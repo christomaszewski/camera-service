@@ -78,6 +78,17 @@ its stricter frame-count check does not qualify hardware decoding.
 
 ## Media dependency update: 2026-10-16
 
+**1.28.10 (2026-12-26).** A security release (seven source archives, upstream's checksums verified by the
+build) and the gst-plugins-rs tag `gstreamer-1.28.10` (plugins report `0.15.4-d085709`). Its `unixfdsrc`
+drops frames stamped before the consumer started, which lost our preview frames until the transport
+timeline was put on the pipeline's running time ([TRANSPORT.md](TRANSPORT.md)). On an Apple-silicon Mac
+(Docker, arm64): the gated suite (830 tests, no skips) and the six service smoke tests pass on the 1.28.10
+dev image; `webrtc_test.sh` passes on the 1.28.10 dev core with the 1.28.10 bridge and with the Ubuntu
+24.04 bridge rebuilt on the new tag (software encoding; the headered and Jetson-encoder scenarios are
+skipped there); the ROS 2 `bridge_test.sh` passes against a 1.28.10 producer. The transport change also
+passes the core tests on GStreamer 1.20 and 1.24 (697 each). Not run on a Jetson: the new bridge tag with
+the hardware encoder, and any vehicle image.
+
 **1.28.9 (2026-11-12).** The pins moved to GStreamer 1.28.9 (seven source archives, upstream's
 checksums verified by the build) and the gst-plugins-rs tag `gstreamer-1.28.9` (plugins still report
 `0.15.4`, now `0.15.4-5d373ca`). On an R39 AGX Orin: the gated suite (765 tests, no skips) and all six
