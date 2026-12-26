@@ -40,12 +40,15 @@ class _Writer:
         size = width * height * 3 + (transport.HEADER_SIZE if header else 0)
         if header:
             desc = (f'appsrc name=src is-live=true format=time caps="{transport.CAPS}" ! '
-                    f'shmsink socket-path="{socket}" shm-size={size * 8} wait-for-connection=false sync=false')
+                    f'shmsink name=sink socket-path="{socket}" shm-size={size * 8} wait-for-connection=false sync=false')
         else:
             desc = (f"videotestsrc is-live=true pattern=smpte ! video/x-raw,format=RGB,width={width},height={height},"
                     f'framerate=20/1 ! shmsink socket-path="{socket}" shm-size={size * 8} wait-for-connection=false sync=false')
         self.pipeline = Gst.parse_launch(desc)
         self.src = self.pipeline.get_by_name("src")
+        self.connected = threading.Event()        # shmsink drops what it gets before a reader is accepted
+        if header:
+            self.pipeline.get_by_name("sink").connect("client-connected", lambda *_a: self.connected.set())
         self.pipeline.set_state(Gst.State.PLAYING)
 
     def push_header_frame(self, frame_id: int, ts_ns: int, *, width: int = W, height: int = H,
@@ -55,6 +58,7 @@ class _Writer:
         payload = hdr + bytes([fill]) * (width * height * 3)
         buf = Gst.Buffer.new_wrapped(payload)
         buf.pts = frame_id * 50_000_000
+        assert self.connected.wait(5), "no reader"
         assert self.src.emit("push-buffer", buf) == Gst.FlowReturn.OK
 
     def stop(self) -> None:
