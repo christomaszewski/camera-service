@@ -41,7 +41,7 @@ from gi.repository import GLib, Gst
 
 from .dropstats import DropStats
 from .gst_frame import FramePayload, GstFrame
-from .keyframe import is_sync_point, parse_caps_kind
+from .keyframe import is_sync_point, parse_caps_kind, stream_identity
 from .sidecar import SidecarWriter
 
 log = logging.getLogger(__name__)
@@ -92,6 +92,9 @@ class RecordingSession:
     # and the exact size the frame in front of it must have. None = frames are pushed as they are.
     feed_tail = None
     feed_luma_bytes = 0
+    # (session) -> None on the main loop: a stream-copied camera changed its parameter sets (pipeline
+    # sets it). The muxer cannot follow that, so this session takes nothing more and a new one must open.
+    on_format_change: Optional[Callable] = None
 
     def __init__(self, index: int, prefix: str, output_dir: str, description: str, *,
                  header_factory: Callable, encoded: bool = False,
@@ -112,9 +115,12 @@ class RecordingSession:
         self._close_lock = threading.Lock()       # serializes close calls without locking out EOS
         self._closing = False
         self.closed = False
-        self._await_key = bool(encoded)           # stream-copy: wait for a sync point before muxing
-        self._caps_applied = False
-        self._caps_kind = None                    # parsed once from the first caps string seen
+        self._encoded = bool(encoded)
+        self._await_key = self._encoded           # stream-copy: wait for a sync point before muxing
+        self._caps_seen: Optional[str] = None     # the last caps string looked at (they rarely change)
+        self._caps_kind = None                    # ... parsed for the sync-point check
+        self._caps_applied: Optional[tuple] = None   # keyframe.stream_identity of what the muxer was given
+        self._format_changed = False
         self._eos_seen = False
         self.frames = 0                           # pushed to the muxer (== sidecar rows)
         self.skipped_awaiting_keyframe = 0
@@ -159,9 +165,16 @@ class RecordingSession:
         with self.lock:
             if self._closing or self.closed or self.error is not None or self._appsrc is None:
                 return PushResult.SKIPPED
+            if caps_str and caps_str != self._caps_seen:
+                self._caps_seen, self._caps_kind = caps_str, parse_caps_kind(caps_str)
+                if self._caps_applied not in (None, stream_identity(caps_str)) and not self._format_changed:
+                    self._format_changed = True
+                    if self.on_format_change is not None:
+                        GLib.idle_add(self._report_format_change)
+            if self._format_changed:
+                self.skipped_awaiting_keyframe += 1
+                return PushResult.SKIPPED
             if self._await_key:
-                if self._caps_kind is None and caps_str:
-                    self._caps_kind = parse_caps_kind(caps_str)
                 media, sf, nal_len = self._caps_kind or (None, None, 4)
                 if not is_sync_point(media, payload, sf, nal_len):
                     self.skipped_awaiting_keyframe += 1
@@ -174,12 +187,12 @@ class RecordingSession:
                 self._record_error(f"frame of {len(payload)} bytes on a recorder feed built for "
                                    f"{self.feed_luma_bytes}; refusing to record a misplaced plane")
                 return PushResult.DROPPED
-            if caps_str and not self._caps_applied:
+            if caps_str and self._caps_applied is None:
                 # The NEGOTIATED encoded caps (stream-format + codec_data: the H.264/H.265 parameter
                 # sets that hvc1/avc keep in caps, not in the bytes) so appsrc -> parser -> muxer
                 # negotiates. The build-time caps were the bare media type.
                 self._appsrc.set_property("caps", _caps_from_string(caps_str))
-                self._caps_applied = True
+                self._caps_applied = stream_identity(caps_str)
             # A block=true appsrc (a FINITE playback source: pipeline._feed_appsrc_props) is never
             # "full" here -- its push-buffer waits for room instead, which is the whole point of a
             # batch reprocess. Only a block=false feed (a live camera) needs the bound enforced by
@@ -207,6 +220,12 @@ class RecordingSession:
             self.frames += 1
             self.sidecar.add(stamp, pts)
             return PushResult.OK
+
+    def resync(self) -> None:
+        """The source reconnected. A stream-copied recording must resume on a keyframe: the frames before
+        it refer to pictures that were lost with the old connection."""
+        with self.lock:
+            self._await_key = self._encoded
 
     def begin_close(self) -> None:
         """Stop accepting frames, cancel a blocked push, then join its accounting before draining."""
@@ -328,6 +347,13 @@ class RecordingSession:
             self._on_fragment(self)
         except Exception as e:   # noqa: BLE001
             log.warning("recording session %d: fragment hook failed: %s", self.index, e)
+        return False   # one-shot
+
+    def _report_format_change(self) -> bool:
+        try:
+            self.on_format_change(self)
+        except Exception as e:   # noqa: BLE001
+            log.error("recording session %d: format-change handler failed: %s", self.index, e)
         return False   # one-shot
 
     def _report_error(self) -> bool:

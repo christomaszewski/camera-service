@@ -118,6 +118,7 @@ class _FakeSession:
         self.result = PushResult.OK
         self.error = None
         self.fail_start = False
+        self.resyncs = 0
 
     def start(self, drops):
         self.start_calls.append(dict(drops))
@@ -566,6 +567,36 @@ def test_health_treats_a_paused_or_finished_playback_as_idle_not_stalled():
         assert p._log_health() is True and p._stalled is False
         p.source.playback = SimpleNamespace(state="playing")
         assert p._log_health() is True and p._stalled is True         # no frames while playing IS a stall
+
+
+def test_a_camera_with_new_parameter_sets_continues_in_a_new_session():
+    with tempfile.TemporaryDirectory() as tmp:
+        p, created, events = _pipe(tmp, stream_copy=True)
+        progress, ended = [], []
+        p.on_session_progress, p.on_session_ended = lambda: progress.append(1), ended.append
+        assert p.activate(run_id="run7")["ok"]
+        old = created[0]
+        old.on_format_change(old)
+        assert len(created) == 2 and p._session is created[1] and p.get_state()["state"] == ACTIVE
+        assert old.finish_calls and "run7" in created[1].prefix and created[1].prefix != old.prefix
+        assert progress and not ended, "to the lifecycle this is a new file, not the end of the recording"
+        old.on_format_change(old)
+        assert len(created) == 2, "a late report from a closed session is ignored"
+
+
+def test_a_new_session_that_cannot_open_is_reported_as_the_end_of_the_recording():
+    with tempfile.TemporaryDirectory() as tmp:
+        p, created, events = _pipe(tmp, stream_copy=True)
+        ended = []
+        p.on_session_ended = ended.append
+        assert p.activate()["ok"]
+
+        def refuse(*_a, **_k):
+            raise RuntimeError("disk full")
+        p._session_factory, p.session_error_fatal = refuse, True
+        created[0].on_format_change(created[0])
+        assert p.get_state()["state"] == INACTIVE and "disk full" in ended[0]["error"]
+        assert p.had_error, "no control plane to start it again: exit, like any other recorder failure"
 
 
 def _main():

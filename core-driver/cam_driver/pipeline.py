@@ -1088,6 +1088,7 @@ class CapturePipeline:
             sess = self._session_factory(self._session_seq, prefix, out_dir, self._session_desc(rec_desc),
                                          header_factory=self._session_header, encoded=self._stream_copy,
                                          on_error=self._on_session_error, on_fragment=self._on_session_fragment)
+            sess.run_id, sess.on_format_change = run_id, self._on_session_format_change
             sess.recording_config, sess.recording_encoder = cfg, enc
             # the one per-frame transform of this session: CFA tiling (8-bit Bayer) or the 16-bit split
             sess.recording_tile_mode, sess.recording_tiler = self._tile_mode, self._splitter or self._tiler
@@ -1215,7 +1216,10 @@ class CapturePipeline:
         if self._session is not sess or self._stopping:
             return   # already closed (a deactivate raced the error), or the process is stopping
         log.error("recording session %d failed (%s); closing it", sess.index, sess.error)
-        result = self.deactivate(wait_eos=False)
+        self._recording_ended(self.deactivate(wait_eos=False))
+
+    def _recording_ended(self, result: dict) -> None:
+        """Nobody asked for the recording to stop, and it did."""
         if self.on_session_ended is not None:
             try:
                 self.on_session_ended(result)
@@ -1226,6 +1230,21 @@ class CapturePipeline:
             self._fatal = True
             if self.loop:
                 self.loop.quit()
+
+    def _on_session_format_change(self, sess) -> None:
+        """The stream-copied camera now sends other parameter sets (a reconfigured or replaced camera, same
+        codec and size; main loop). One .mkv track holds one set, so finalize these files and go on in a new
+        session. Recording was commanded and stays commanded: to the lifecycle this is a new file."""
+        if self._session is not sess or self._stopping:
+            return
+        log.warning("the camera's encoder parameters changed; closing recording session %d and continuing in "
+                    "a new one, from the next keyframe", sess.index)
+        self.deactivate(wait_eos=True)
+        result = self.activate(run_id=sess.run_id)
+        if result["ok"]:
+            self._fire_progress()
+        else:
+            self._recording_ended(result)
 
     # ---- shutdown ----------------------------------------------------------
     def request_stop(self) -> None:
@@ -1435,6 +1454,9 @@ class CapturePipeline:
                 self._pub_seq = 0
                 with self._base_lock:
                     self._pts_memo.clear()
+                sess = self._session
+                if sess is not None:
+                    sess.resync()   # a stream-copied recording resumes on a keyframe
                 # start() is INSIDE the try deliberately. For GigE it issues Aravis CONTROL writes
                 # (set_acquisition_mode, start_acquisition) which raise GLib.Error if the camera
                 # drops again between reopen and AcquisitionStart -- an ordinary sequence while a

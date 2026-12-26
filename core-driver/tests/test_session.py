@@ -283,6 +283,38 @@ def test_h264_session_waits_for_a_keyframe_then_applies_caps_once():
         assert sc.header["first_pts"] == 166 and sc.rows == [(3, 166), (4, 200)]
 
 
+def test_a_reconnect_resumes_on_a_keyframe():
+    with tempfile.TemporaryDirectory() as tmp:
+        s, appsrc, bus, pipe, sc, order = _session(tmp, encoded=True)
+        s.start(DROPS0)
+        assert s.push(IDR, 0, _stamp(1), H264_BS) is PushResult.OK
+        s.resync()
+        assert s.push(P_FRAME, 33, _stamp(2), H264_BS) is PushResult.SKIPPED
+        assert s.push(IDR, 66, _stamp(3), H264_BS) is PushResult.OK
+        assert sc.rows == [(1, 0), (3, 66)] and appsrc.caps == [("caps", H264_BS)]
+        raw = _session(tmp)[0]
+        raw.start(DROPS0)
+        raw.resync()
+        assert raw.push(b"a" * 8, 0, _stamp(1)) is PushResult.OK, "raw frames all stand alone"
+
+
+def test_new_parameter_sets_end_the_session_once_and_nothing_wrong_is_muxed():
+    avc = "video/x-h264, stream-format=(string)avc, alignment=(string)au, codec_data=(buffer)01640028ff"
+    idr = b"\x00\x00\x00\x03\x65\x88\x84"
+    with tempfile.TemporaryDirectory() as tmp:
+        s, appsrc, bus, pipe, sc, order = _session(tmp, encoded=True)
+        changed = []
+        s.on_format_change = changed.append
+        s.start(DROPS0)
+        assert s.push(idr, 0, _stamp(1), avc) is PushResult.OK
+        assert s.push(idr, 33, _stamp(2), avc + ", framerate=(fraction)25/1") is PushResult.OK, "same sets"
+        assert changed == []
+        other = avc.replace("01640028ff", "01640033ff")
+        assert s.push(idr, 66, _stamp(3), other) is PushResult.SKIPPED
+        assert s.push(idr, 99, _stamp(4), other) is PushResult.SKIPPED
+        assert changed == [s] and len(sc.rows) == 2 and s.skipped_awaiting_keyframe == 2
+
+
 def test_mjpeg_session_records_from_the_first_frame():
     with tempfile.TemporaryDirectory() as tmp:
         s, appsrc, bus, pipe, sc, order = _session(tmp, encoded=True)
