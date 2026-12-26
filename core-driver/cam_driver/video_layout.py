@@ -51,6 +51,7 @@ def colorimetry_text(numbers) -> str | None:
 class FrameLayout:
     def __init__(self, fmt: str, width: int, height: int):
         self.format, self.width, self.height = fmt, int(width), int(height)
+        Gst.init(None)        # a source may be built before anything else did this, and parsing caps then crashes
         caps = Gst.Caps.from_string(f"video/x-raw,format={fmt},width={self.width},height={self.height}")
         info = GstVideo.VideoInfo.new_from_caps(caps)
         n = info.finfo.n_planes
