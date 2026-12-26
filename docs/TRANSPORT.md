@@ -61,6 +61,8 @@ Rules the writer follows:
 - Put the socket in the camera instance's `cam_<name>_sock` volume (`shm.socket_path`, default
   `/tmp/cam/in` — not one of the core's own endpoints) and run with `ipc: host`. Create the volume
   if it does not exist (`docker volume create cam_<name>_sock`); whichever side starts first may.
+- Remove the file at that path before you bind it: a killed writer leaves its socket behind, `unixfdsink`
+  refuses to start over it, and `shmsink` silently serves on `/tmp/cam/in.0` instead, where nobody looks.
 - `shmsink wait-for-connection=false` (the core may not be up yet) and a `shm-size` that holds a few
   frames. `sync=true` when the frames come from a real clock, `false` for an as-fast-as-possible render.
 - `unixfd`: the core ignores the PTS, so any will do. Another `unixfdsrc` reader of the same socket

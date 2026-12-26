@@ -64,6 +64,18 @@ class Settings:
         self.shm_frames = max(2, int(env.get("CAM_SOURCE_SHM_FRAMES", "8") or 8))
 
 
+def _claim_socket(path: str) -> None:
+    """Remove the socket file a killed writer left behind. unixfdsink refuses to start over it. shmsink is
+    worse: it serves on `<path>.0` instead and says nothing, so the core never gets another frame."""
+    try:
+        os.unlink(path)
+        log.warning("ros2-source: removed the socket an earlier writer left at %s", path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise RuntimeError(f"cannot clear the socket path {path}: {e}") from e
+
+
 class Feeder:
     """The GStreamer side: an output pipeline built once for the pinned format, a convert pipeline
     built lazily for the input caps actually seen (rebuilt if they change). Thread-safe pushes:
@@ -97,6 +109,7 @@ class Feeder:
     # ---- output pipeline --------------------------------------------------------------------------
     def start(self) -> None:
         s, p = self.s, self.pinned
+        _claim_socket(s.socket)
         if s.transport == "unixfd":
             if Gst.ElementFactory.find("unixfdsink") is None:
                 raise RuntimeError(f"transport unixfd needs GStreamer >= 1.24 (unixfdsink); this image has {Gst.version_string()}")
@@ -104,20 +117,15 @@ class Feeder:
             from gi.repository import GstAllocators  # noqa: WPS433
             self._GstAllocators = GstAllocators
             self._fd_alloc = GstAllocators.FdAllocator.new()
-            # unixfdsink will not rebind over a stale socket left by a killed writer
-            try:
-                os.unlink(s.socket)
-            except FileNotFoundError:
-                pass
             desc = (f'appsrc name=out is-live=true format=time do-timestamp=false caps="{p.unixfd_caps()}" '
-                    f'! queue max-size-buffers=4 leaky=downstream ! unixfdsink socket-path="{s.socket}" sync=false')
+                    f'! queue max-size-buffers=4 leaky=downstream ! unixfdsink name=sink socket-path="{s.socket}" sync=false')
         else:
             caps = F.HEADER_CAPS if s.transport == "header" else p.raw_caps()
             per_frame = p.frame_bytes + (F.HEADER_SIZE if s.transport == "header" else 0)
             shm_size = per_frame * s.shm_frames + 4096
             desc = (f'appsrc name=out is-live=true format=time do-timestamp=false caps="{caps}" '
                     f'! queue max-size-buffers=4 leaky=downstream '
-                    f'! shmsink socket-path="{s.socket}" wait-for-connection=false shm-size={shm_size} sync=false')
+                    f'! shmsink name=sink socket-path="{s.socket}" wait-for-connection=false shm-size={shm_size} sync=false')
         self.out_pipeline = Gst.parse_launch(desc)
         self.out = self.out_pipeline.get_by_name("out")
         bus = self.out_pipeline.get_bus()
@@ -125,6 +133,10 @@ class Feeder:
         bus.connect("message::error", self._on_out_error)
         if self.out_pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             raise RuntimeError(f"output pipeline failed to start: {desc}")
+        serving = self.out_pipeline.get_by_name("sink").get_property("socket-path")
+        if serving != s.socket:             # shmsink again: another writer took the path in between
+            self.stop()
+            raise RuntimeError(f"serving on {serving} instead of {s.socket}, where the core looks")
         log.info("ros2-source: %s -> %s (%s framing) as %s %dx%d @ %g fps", s.topic, s.socket, s.transport,
                  p.pixel_format, p.width, p.height, p.fps)
 

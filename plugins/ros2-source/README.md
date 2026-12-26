@@ -55,9 +55,10 @@ pinned format + geometry + fps, compressed, qos); nothing is configured twice.
   `video/x-bayer,format=rggb` (unixfd); a `bayer_*8` topic of the same pattern passes through, a
   color topic cannot be turned into a mosaic (dropped, logged).
 - **unixfd** needs GStreamer ≥ 1.24 in the core too (JP7); on JP6 the core refuses it at open with the
-  reason — use `header`, which carries the same stamps. The node unlinks a stale socket before binding.
-- **Restarts.** The node owns the socket; the core reconnects when it restarts (and vice versa). An
-  output pipeline error exits the container (compose restarts it).
+  reason — use `header`, which carries the same stamps.
+- **Restarts.** The node owns the socket; the core reconnects when it restarts (and vice versa). It removes
+  whatever an earlier writer left at the path before it binds, so give each path one writer. It exits, and
+  compose restarts it, on an output pipeline error and when it cannot serve on exactly that path.
 
 ## Image
 

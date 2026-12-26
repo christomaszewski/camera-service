@@ -1,8 +1,10 @@
-"""ROS2-source conversion overload tests with real GStreamer, without a ROS installation.
+"""ROS2-source output socket and conversion overload tests with real GStreamer, without a ROS installation.
 
 Run in cam-dev on GStreamer 1.20 and a modern image:
     python3 -m pytest core-driver/tests/test_ros2_source_feeder.py
 """
+import os
+import socket
 import sys
 import threading
 from pathlib import Path
@@ -125,3 +127,56 @@ def test_rebuild_accounts_for_discarded_tail_and_resets_conversion_sequence(feed
     feeder.stop()
     feeder.stop()
     assert feeder._dropped == count + 1, "cleanup must not count the old tail twice"
+
+
+TRANSPORTS = ["raw", "header"] + ["unixfd"] * (Gst.ElementFactory.find("unixfdsink") is not None)
+
+
+def _on_socket(path, transport):
+    return Feeder(Settings({"CAM_SOURCE_TOPIC": "/test/image", "CAM_SOURCE_TRANSPORT": transport,
+                            "CAM_SOURCE_SOCKET": str(path), "CAM_SOURCE_WIDTH": "64", "CAM_SOURCE_HEIGHT": "48"}))
+
+
+def _reads(transport, path):
+    """Can the core's reader get at it?"""
+    element = "unixfdsrc" if transport == "unixfd" else "shmsrc"
+    reader = Gst.parse_launch(f"{element} socket-path={path} ! fakesink")
+    ok = reader.set_state(Gst.State.PLAYING) != Gst.StateChangeReturn.FAILURE
+    reader.set_state(Gst.State.NULL)
+    return ok
+
+
+@pytest.mark.parametrize("left", ["nothing", "dead socket", "dangling link"])
+@pytest.mark.parametrize("transport", TRANSPORTS)
+def test_the_writer_serves_the_configured_socket_whatever_was_left_there(tmp_path, transport, left):
+    path = tmp_path / "in"
+    if left == "dead socket":           # what a killed writer leaves: shmsink used to serve on in.0 instead
+        with socket.socket(socket.AF_UNIX) as s:
+            s.bind(str(path))
+    elif left == "dangling link":
+        path.symlink_to(tmp_path / "gone")
+    feeder = _on_socket(path, transport)
+    try:
+        feeder.start()
+        assert _reads(transport, path)
+        assert [p.name for p in tmp_path.iterdir()] == ["in"]
+    finally:
+        feeder.stop()
+
+
+@pytest.mark.parametrize("transport", TRANSPORTS)
+def test_a_path_that_cannot_be_cleared_stops_the_writer(tmp_path, transport):
+    (tmp_path / "in").mkdir()
+    with pytest.raises(RuntimeError, match="cannot clear the socket path"):
+        _on_socket(tmp_path / "in", transport).start()
+
+
+def test_serving_anywhere_else_stops_the_writer(tmp_path, monkeypatch):
+    # another writer that takes the path between the clearing and the bind
+    with socket.socket(socket.AF_UNIX) as s:
+        s.bind(str(tmp_path / "in"))
+    monkeypatch.setattr(os, "unlink", lambda _path: None)
+    feeder = _on_socket(tmp_path / "in", "raw")
+    with pytest.raises(RuntimeError, match=r"serving on .*in\.0 instead of"):
+        feeder.start()
+    assert feeder.out_pipeline is None
