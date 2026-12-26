@@ -153,7 +153,8 @@ class Source(ABC):
     def link_stats(self) -> dict:
         """Flat scalars about the link and the camera's clock that only the source can see, merged
         into the health `stream` entry (docs/HEALTH.md). `rtp.packets_lost`, a running total, also
-        raises WARN when it moves. Called on the health thread; must not block. Default: nothing."""
+        raises WARN when it moves, and `video.b_frames` while it is true. Called on the health
+        thread; must not block. Default: nothing."""
         return {}
 
     # ---- reconnect (optional; default = unsupported) -----------------------

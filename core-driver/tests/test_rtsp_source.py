@@ -215,6 +215,35 @@ def test_a_hardware_decoder_that_shows_nothing_is_replaced_once(monkeypatch, cap
     assert not video(60) and "decode.no_picture_s" not in s.link_stats(), "not decoding at all"
 
 
+# ---- frame order ----------------------------------------------------------------------------
+def _order(s, frames):
+    """Frames in the order of arrival, by their place in display order."""
+    for f in frames:
+        s._note_order(f * SEC // 25)
+        s._frame_id += 1
+    return s.link_stats()["video.b_frames"]
+
+
+def test_b_frames_are_named_once(caplog, monkeypatch):
+    s = _source(probe=False)
+    monkeypatch.setattr(rtsp_mod.GstPipelineSource, "reopen", lambda self: None)
+    assert not _order(s, range(50))
+    s._note_order(Gst.CLOCK_TIME_NONE)
+    assert _order(s, [52, 50, 51, 55, 53, 54]), "I B B P: known within two groups"
+    assert _order(s, range(56, 400)) and caplog.text.count("sends B-frames") == 1
+    s.reopen()
+    assert not _order(s, range(50)), "a new connection is judged anew"
+    assert _order(s, [52, 51, 50, 56, 54, 53, 55]) and caplog.text.count("sends B-frames") == 1
+
+
+def test_a_timeline_that_steps_back_now_and_then_is_not_b_frames(caplog):
+    s = _source(probe=False)
+    for k in range(6):
+        assert not _order(s, range(k * 150 - 3 * (k > 0), (k + 1) * 150)), "a resync: one step, then on"
+    assert not _order(s, [900, 900, 900, 900, 901]), "a burst that shares one time"
+    assert "B-frames" not in caplog.text
+
+
 # ---- capture time ---------------------------------------------------------------------------
 class _Camera:
     """Frames through _extract_capture, with a reference timestamp meta that runs at `rate` of real time
@@ -437,6 +466,16 @@ def test_h264_behind_a_login_and_an_audio_stream(serve):
         assert stats["rtp.packets"] > 0 and stats["rtp.packets_lost"] == 0
         r.s.stop()
         assert r.s.link_stats()["rtp.packets"] >= stats["rtp.packets"], "kept across a reconnect"
+
+
+@needs_h264
+@pytest.mark.parametrize("b_frames", [False, True])
+def test_a_camera_with_b_frames_is_noticed(serve, caplog, b_frames):
+    port, _ = serve(320, 240, 25, "--codec", "h264", *["--bframes"] * b_frames)
+    with _Run(f"rtsp://127.0.0.1:{port}/test") as r:
+        r.wait(lambda: len(r.enc) >= 60 and len(r.raw) >= 10)
+        assert r.s.link_stats()["video.b_frames"] is b_frames
+    assert caplog.text.count("sends B-frames") == int(b_frames)
 
 
 @needs_h264
