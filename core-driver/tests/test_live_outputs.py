@@ -245,3 +245,21 @@ def test_a_source_reports_what_the_decoder_read_in_the_stream(sent, encode, expe
     finally:
         source.stop()
     assert seen and set(seen) == {expected}, "known before the first frame is handed over"
+
+
+def test_the_simulated_mjpeg_camera_sends_full_range_pictures():
+    # as a real one does; it used to send limited-range pixels in a JPEG, whose colours no consumer gets right
+    source, seen = make_source(parse_config({
+        "camera": {"type": "usb"}, "usb": {"fake": True, "pixel_format": "MJPEG", "width": 64, "height": 48}})), []
+    source.open()
+    source.configure()
+    source.start(lambda _stamp, data: seen.append((bytes(data), source.colorimetry)), lambda *_a: None)
+    try:
+        deadline = time.monotonic() + 10
+        while not seen and time.monotonic() < deadline:
+            time.sleep(0.02)
+    finally:
+        source.stop()
+    frame, colorimetry = seen[0]
+    white, blue = frame[10 * 64 + 4], frame[10 * 64 + 59]
+    assert colorimetry == "1:4:0:0" and white >= 250 and blue <= 34      # limited range: 235 and 41

@@ -30,8 +30,12 @@ from .gstbase import GstPipelineSource
 log = logging.getLogger(__name__)
 
 # Fake encoders (videotestsrc raw -> encoded) so the encoded path is CI-testable without a device.
+# A JPEG holds full-range BT.601, but videotestsrc paints YUV in limited range and jpegenc takes it as it
+# is: only a picture painted as RGB and converted looks like what a camera sends.
+_FAKE_JPEG = ("capsfilter caps=video/x-raw,format=RGB ! videoconvert ! "
+              "video/x-raw,format=I420,colorimetry=(string)1:4:0:0 ! jpegenc")
 _FAKE_ENCODER = {
-    "MJPEG": "jpegenc", "JPEG": "jpegenc",
+    "MJPEG": _FAKE_JPEG, "JPEG": _FAKE_JPEG,
     "H264": "x264enc tune=zerolatency key-int-max=15 speed-preset=ultrafast",
     "H265": "x265enc",
 }
@@ -88,7 +92,7 @@ class UsbSource(GstPipelineSource):
             else:
                 log.info("usb: raw outputs disabled; recording without decoding")
             if self.cfg.fake:
-                enc = _FAKE_ENCODER.get(self.cfg.pixel_format.upper(), "jpegenc")
+                enc = _FAKE_ENCODER.get(self.cfg.pixel_format.upper(), _FAKE_JPEG)
                 head = (f"videotestsrc is-live=true do-timestamp=true ! "
                         f"video/x-raw,width={w},height={h},framerate={fps}/1 ! {enc}")
                 tee_caps = caps                 # jpegenc output: bare media type is fine
