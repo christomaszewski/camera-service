@@ -54,6 +54,14 @@ def parse_caps_kind(caps_str: Optional[str]) -> Tuple[Optional[str], Optional[st
     return media, stream_format, nal_len
 
 
+def stream_identity(caps_str: str) -> tuple:
+    """What a muxer that has started cannot change: media type, stream-format and the out-of-band
+    parameter sets (codec_data). Other caps fields may come and go without a new file."""
+    media, stream_format, _ = parse_caps_kind(caps_str)
+    codec_data = _CODEC_DATA_RE.search(caps_str)
+    return media, stream_format, codec_data.group(1).lower() if codec_data else None
+
+
 def _annexb_nal_headers(data: bytes):
     """Yield the NAL header byte(s) offset after each Annex B start code (00 00 01 / 00 00 00 01)."""
     i = 0
