@@ -150,6 +150,12 @@ class Source(ABC):
         (replay: derived from the sidecar CSV). None = use the configured frame_rate."""
         return None
 
+    def link_stats(self) -> dict:
+        """Flat scalars about the link and the camera's clock that only the source can see, merged
+        into the health `stream` entry (docs/HEALTH.md). `rtp.packets_lost`, a running total, also
+        raises WARN when it moves. Called on the health thread; must not block. Default: nothing."""
+        return {}
+
     # ---- reconnect (optional; default = unsupported) -----------------------
     # The pipeline parks its shutdown event here (CapturePipeline.__init__). Any long wait inside
     # reopen() MUST poll it and bail out early: shutdown() joins the reconnect worker for only
