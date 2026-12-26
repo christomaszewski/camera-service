@@ -260,6 +260,7 @@ class ReplaySource(GstPipelineSource):
         self._finished = False
         self._failed = False
         self._window_ended = False  # stream-copy: this reader has passed `to` (see _stamp_probe)
+        self._reader_up = threading.Event()   # stream-copy: set_state(PLAYING) has returned (see _stamp_probe)
         self._mkv_caps = None
         self._enc = None            # (caps, parser, decoder) for a stream-copy run
         self._untile = None         # frame-bytes transform back to the source frame: un-tiling a CFA-tiled
@@ -644,7 +645,11 @@ class ReplaySource(GstPipelineSource):
                 self._rawsink.connect("propose-allocation", self._propose_allocation)
         if self._encsink is not None:
             self._encsink.connect("new-sample", self._on_enc)
-        self._pipeline.set_state(Gst.State.PLAYING)
+        self._reader_up.clear()
+        try:
+            self._pipeline.set_state(Gst.State.PLAYING)
+        finally:
+            self._reader_up.set()
 
     def _rebuild(self, idx: int) -> None:
         """Tear the current reader down and bring up session `idx`'s (main loop)."""
@@ -739,6 +744,19 @@ class ReplaySource(GstPipelineSource):
         """A stream-copy run ends its window HERE: the first AU at or past `to` is replaced by EOS behind
         the AUs still queued in both branches (and in the decoder), and _on_eos finishes once they are
         out. Finishing at the tee cut them off. The AU itself meets a closed pad, which stops the reader."""
+        # No AU passes before set_state(PLAYING) has returned. An async=false sink that gets one earlier can go
+        # PLAYING by itself, and then holds its lock for as long as our callback takes. set_state needs that
+        # lock: in a coordinated start the callback waits for the release, and the release for this thread.
+        self._reader_up.wait()
+        # Pictures find their stamp by PTS, and the file has those in whole milliseconds: AUs that came in one
+        # burst (a camera's first GOP) can share one. The parser drops a repeated PTS and the decoder makes one
+        # up, which no stamp has. Nobody else holds the buffer yet, so tell them apart by a nanosecond here.
+        buf = info.get_buffer()
+        pts = buf.pts
+        while pts in self._stamps:
+            pts += 1
+        if pts != buf.pts:
+            buf.pts = pts
         ret = super()._stamp_probe(pad, info)
         if self._window_ended:
             for branch in pad.get_parent_element().srcpads:
