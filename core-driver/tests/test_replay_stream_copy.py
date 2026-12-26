@@ -27,11 +27,12 @@ def _grey(i):
     return 30 + 2 * i
 
 
-def _record(run_dir, fps, gop=60, parts=1, codec="h264"):
+def _record(run_dir, fps, gop=60, parts=1, codec="h264", burst=0):
     """N frames in `parts` files; a keyframe every `gop`. Returns the access units. MJPEG frames come a
-    little irregularly, as from a real camera."""
+    little irregularly, as from a real camera. The first `burst` frames come 0.1 ms apart."""
     base, interval, aus = run_dir / "cam", Gst.SECOND // fps, []
     times = [i * interval + (i * 7 % 5) * 2_000_000 * (codec == "mjpeg") for i in range(N)]
+    times[:burst] = [i * 100_000 for i in range(burst)]
     encoder = "jpegenc ! image/jpeg" if codec == "mjpeg" else (
         f"x264enc bframes=0 key-int-max={gop} speed-preset=ultrafast bitrate=2000 option-string=scenecut=0 ! "
         f"h264parse ! video/x-h264,stream-format=avc,alignment=au")
@@ -143,6 +144,47 @@ def test_a_coordinated_low_rate_replay_becomes_ready(tmp_path, threads, parts, w
 def test_a_slow_consumer_gets_every_picture_whole(tmp_path, threads):
     """It used to cost AUs in front of the decoder, and with them every picture up to the next keyframe."""
     _replay(tmp_path, _record(tmp_path, 25), range(N), speed=4.0, slow_s=0.02)
+
+
+@pytest.mark.parametrize("codec", ["h264", "mjpeg"])
+def test_frames_of_one_millisecond_keep_their_own_stamps(tmp_path, threads, codec):
+    """The file's clock has whole milliseconds, so the frames of a burst share a PTS there."""
+    aus, pictures, units = _record(tmp_path, 25, codec=codec, burst=6), [], []
+    src = _source(tmp_path, speed=0.0)
+    try:
+        src.start(lambda stamp, data: pictures.append((stamp.frame_id, stamp.timestamp_ns, bytes(data)[W * H // 2])),
+                  lambda stamp, data, caps=None: units.append((stamp.frame_id, bytes(data))))
+        assert _spin(lambda: src.finished), (len(units), len(pictures))
+    finally:
+        src.stop()
+    assert units == list(enumerate(aus))
+    assert [i for i, _ts, _level in pictures] == list(range(N))
+    assert [ts - T0 for _i, ts, _level in pictures[:6]] == [0, 100_000, 200_000, 300_000, 400_000, 500_000]
+    assert all(abs(level - _grey(i)) <= 1 for i, _ts, level in pictures)
+
+
+def test_no_data_flows_until_the_reader_is_playing(tmp_path, threads):
+    """A sink that gets data while set_state(PLAYING) still runs can start by itself and hold the lock that
+    set_state needs for as long as the callback takes: for ever, in a coordinated start."""
+    _record(tmp_path, 25)
+    src, early, got = _source(tmp_path, speed=0.0), [], []
+    set_state = src._pipeline.set_state
+
+    def slow_set_state(state):
+        ret = set_state(state)
+        if state == Gst.State.PLAYING:
+            time.sleep(0.5)            # a loaded host, between two steps of the state change
+            early.append((len(got), src._idx))
+        return ret
+
+    src._pipeline.set_state = slow_set_state
+    try:
+        src.start(lambda stamp, data: got.append(stamp), lambda stamp, data, caps=None: got.append(stamp))
+        assert _spin(lambda: src.finished), len(got)
+    finally:
+        src.stop()
+    assert early == [(0, 0)]
+    assert len(got) == 2 * N
 
 
 def test_a_loop_keeps_pictures_and_stamps_together(tmp_path, threads):
