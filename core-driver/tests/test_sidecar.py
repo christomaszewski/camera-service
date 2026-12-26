@@ -10,12 +10,14 @@ No GStreamer here -- sidecar.py is pure stdlib, so this runs anywhere.
 
 Run: python3 core-driver/tests/test_sidecar.py
 """
+import errno
 import json
 import os
 import queue
 import sys
 import tempfile
 import time
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -84,6 +86,27 @@ def test_failed_writer_is_attested_in_the_json_summary():
         assert data.get("sidecar_csv_failed") is True
         assert data["drops"]["frames"] == 10
         assert data["base_timestamp_ns"] == 5   # the header survives the summary merge
+
+
+def test_a_full_disk_at_close_leaves_the_header_intact():
+    # The JSON used to be rewritten in place: opening it for writing emptied it, and with the disk full
+    # (often why the session ended) nothing could be written back.
+    def full(*args, **_):
+        if len(args) > 1:
+            args[1].write('{"width": ')      # json.dump: a part still fits
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    for target in ("json.dump", "os.fsync"):
+        with tempfile.TemporaryDirectory() as tmp:
+            w = SidecarWriter(os.path.join(tmp, "cam"))
+            w.write_header(_header())
+            with open(os.path.join(tmp, "cam.json")) as f:
+                before = f.read()
+            with mock.patch(target, full):
+                w.write_summary({"frames": 10}, {"session": {"frames_recorded": 10}})
+            with open(os.path.join(tmp, "cam.json")) as f:
+                assert f.read() == before and json.loads(before)["base_timestamp_ns"] == 5, target
+            assert os.listdir(tmp) == ["cam.json"], "no half-written file left behind"
 
 
 def test_healthy_writer_records_no_failure_flag():

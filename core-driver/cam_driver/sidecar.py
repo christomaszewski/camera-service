@@ -111,9 +111,27 @@ class SidecarWriter:
 
     def write_header(self, header: SidecarHeader) -> None:
         os.makedirs(os.path.dirname(self._json_path) or ".", exist_ok=True)
-        with open(self._json_path, "w") as f:
-            json.dump(asdict(header), f, indent=2)
+        self._write_json(asdict(header))
         log.info("wrote sidecar header %s", self._json_path)
+
+    def _write_json(self, data: dict, *, sync: bool = False) -> None:
+        """Replace the JSON in one step. Written in place, a disk that is full at close (often what
+        ended the session) left an empty file where the header had been, and with it went the time base
+        and pixel format needed to read the recording. `sync` is not for the feed thread."""
+        tmp = self._json_path + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(data, f, indent=2)
+                if sync:
+                    f.flush()
+                    os.fsync(f.fileno())
+            os.replace(tmp, self._json_path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     def write_summary(self, summary: dict, extra: Optional[dict] = None) -> None:
         """Merge a final summary (the drop counters, plus any `extra` top-level attestation such as
@@ -131,11 +149,11 @@ class SidecarWriter:
                 # Self-attesting: the CSV is truncated, so a consumer must not read a missing
                 # frame_id as "this frame was never captured".
                 data["sidecar_csv_failed"] = True
-            with open(self._json_path, "w") as f:
-                json.dump(data, f, indent=2)
+            self._write_json(data, sync=True)
             log.info("wrote sidecar drop summary: %s", summary)
         except (OSError, ValueError) as e:
-            log.warning("could not write sidecar summary: %s", e)
+            log.warning("could not write the closing summary into %s (what it held before is unchanged): %s",
+                        self._json_path, e)
 
     def start(self) -> None:
         os.makedirs(os.path.dirname(self._csv_path) or ".", exist_ok=True)
