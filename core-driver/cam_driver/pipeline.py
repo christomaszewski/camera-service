@@ -39,6 +39,7 @@ Packed formats (Mono10p/Mono12Packed) need a bit-unpack step not implemented yet
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 import logging
 import uuid
 import math
@@ -69,6 +70,7 @@ from .session import SESSION_CLOSE_S, SESSION_DRAIN_S, PushResult, RecordingSess
 from .sidecar import SidecarHeader
 from .sources.base import SourceConfigChanged
 from .timestamps import FrameStamp
+from .video_layout import FrameLayout
 
 log = logging.getLogger(__name__)
 
@@ -226,6 +228,8 @@ class CapturePipeline:
         self._split_mode = "off"
         self._splitter = None
         self._rec_frame_bytes = None
+        self._layout: Optional[FrameLayout] = None   # how the source's frames lie in memory (build)
+        self._short_frames = 0
         self._nv12_probe = rec.probe_nv12_feed      # swapped for a stub by the unit tests (it runs the encoder)
         self._vconv_probe = rec.probe_videoconvert_feed    # likewise: the split's second choice of feed
         self._chroma_blocks = {}                    # (width, height) -> recorder.ChromaBlock, built once
@@ -309,8 +313,8 @@ class CapturePipeline:
         self._gst_format, self._bits, self._bayer, packed, self._is_color = parse_pixel_format(pf)
         self._width, self._height = int(width), int(height)
         if packed:
-            log.warning("pixel format %s appears PACKED; fed as %s and will misinterpret data. "
-                        "Use Mono8/Mono16/Bayer*8 or add an unpack step.", pf, self._gst_format)
+            raise ValueError(f"pixel format {pf} packs its pixels across byte boundaries, which nothing here "
+                             f"unpacks; set the camera to the unpacked format")
 
         # a playback source knows its real delivered rate (e.g. replay: sidecar median);
         # an explicit camera.frame_rate still wins
@@ -320,6 +324,7 @@ class CapturePipeline:
         caps = (f"video/x-raw,format={self._gst_format},width={self._width},"
                 f"height={self._height},framerate={framerate}")
         self._image_size = bytes_per_frame(self._gst_format, self._width, self._height)
+        self._layout = FrameLayout(self._gst_format, self._width, self._height)
         frame_bytes = self._image_size
         self._fps = fps
         self._raw_caps, self._framerate = caps, framerate
@@ -649,6 +654,9 @@ class CapturePipeline:
         if self._stopping:
             return   # draining for EOS; stop feeding the pipeline
         sess = self._session   # read ONCE: None while inactive, and once a close has begun
+        if self._layout is not None and not self._layout.accepts(len(frame_bytes)):
+            self._refuse_short_frame(stamp, len(frame_bytes), recording=sess is not None and not self._stream_copy)
+            return
         # stream-copy: this branch is best-effort consumer pixels; the recording (_on_encoded) owns
         # the timeline and this call must not move it -- see _pts_for.
         pts = self._pts_for(stamp, own=not self._stream_copy)
@@ -657,8 +665,10 @@ class CapturePipeline:
         # rides its own session pipeline, so a stall here is a publish drop, not a recording loss.
         if not self._discard_main and not self._queue_full(
                 self.appsrc, len(frame_bytes), "camsrc", publish=True):
-            self._push_checked(self.appsrc, _new_buffer(frame_bytes, pts, stamp.frame_id), "camsrc",
-                               publish=True)
+            buf = _new_buffer(frame_bytes, pts, stamp.frame_id)
+            if self._layout is not None:
+                self._layout.describe(buf, len(frame_bytes))
+            self._push_checked(self.appsrc, buf, "camsrc", publish=True)
 
         # The recording feed (raw / re-encode): the open session's private appsrc, CFA-tiled when
         # configured (the tee above keeps the mosaic for transport/preview/raw). Same PTS/frame_id.
@@ -833,6 +843,18 @@ class CapturePipeline:
         # decode branch (_on_frame), so the RTCP->NTP provenance stays complete under decode-branch load.
         self._account(stamp)
 
+    def _refuse_short_frame(self, stamp: FrameStamp, size: int, *, recording: bool) -> None:
+        """A frame with bytes missing. Recorded, it would be a blank picture that counts as a good one."""
+        self._short_frames += 1
+        if self._short_frames % 100 == 1:
+            log.error("the camera delivered %d bytes for a %s %dx%d frame of %d; dropped %d such frame(s) so far",
+                      size, self._gst_format, self._width, self._height, self._layout.packed_size,
+                      self._short_frames)
+        if recording:
+            self._note_push_drop(publish=False)
+        if not self._stream_copy:
+            self._account(stamp)
+
     def _feed_recording(self, sess, stamp: FrameStamp, pts: int, payload: FramePayload,
                         caps_str: str = None) -> bool:
         """Push one frame into the open session (CFA-tiled when configured). DROPPED = the recording
@@ -841,7 +863,8 @@ class CapturePipeline:
         tiler = getattr(sess, "recording_tiler", self._splitter or self._tiler)
         if tiler is not None:
             try:
-                payload = tiler(bytes(payload) if isinstance(payload, GstFrame) else payload)
+                payload = bytes(payload) if isinstance(payload, GstFrame) else payload
+                payload = tiler(self._layout.pack(payload) if self._layout is not None else payload)
             except Exception as e:   # noqa: BLE001 -- a frame the transform cannot take (wrong size)
                 # is a recording loss, never a reason to take the capture thread and the transport down
                 n = self._note_push_drop(publish=False)
@@ -918,7 +941,13 @@ class CapturePipeline:
         with `split` the recorder is described for the 8-bit frame a 16-bit source is stored as."""
         extra = {"luma_feed": "nv12"} if feed == "nv12" else {}
         bits, color = (8, False) if split else (self._bits, self._is_color)
-        return self._recorder_desc(cfg, bits, loc, self._fps, color, self._enc_parser, **extra)
+        desc, enc = self._recorder_desc(cfg, bits, loc, self._fps, color, self._enc_parser, **extra)
+        if enc == "x265-lossless" and (self._width % 2 or self._height % 2):
+            log.warning("recorder: x265-lossless needs even width and height (%dx%d); using ffv1, which is "
+                        "lossless too", self._width, self._height)
+            return self._recorder_desc(replace(cfg, encoder="ffv1"), bits, loc, self._fps, color,
+                                       self._enc_parser)
+        return desc, enc
 
     def _split_plan(self, cfg, loc: str):
         """Can this 16-bit source be stored through the 8-bit lossless recorder (gray16_split)? Returns
@@ -1145,6 +1174,8 @@ class CapturePipeline:
             if self._rec_chroma is not None:
                 sess.feed_tail = self._rec_chroma
                 sess.feed_luma_bytes = self._rec_frame_bytes or self._image_size
+            elif not self._stream_copy:
+                sess.feed_layout = self._layout      # (a split frame never needs it: its width is 2 x even)
             sess.settings_path = loc + ".recording-settings.json"
             snapshot = {"schema_version": 1, "created_unix_s": time.time(),
                         "session_index": sess.index, "session_prefix": prefix, "run_id": run_id,

@@ -20,6 +20,7 @@ gi.require_version("Aravis", "0.8")
 from gi.repository import Aravis
 
 from ..camera import GigECamera
+from ..formats import bytes_per_frame, parse_pixel_format
 from ..timestamps import TimestampExtractor, TimestampSource
 from .base import OnFrame, Source
 
@@ -63,9 +64,8 @@ class GigeSource(Source):
 
     def _compute_image_size(self) -> int:
         _x, _y, w, h = self.camera.sensor_geometry()
-        pf = self.cfg.pixel_format or "Mono8"
-        bytes_pp = 2 if any(tok in pf for tok in ("16", "12", "10")) else 1
-        return int(w) * int(h) * bytes_pp
+        # What the camera is set to, not what the config asked for: it may have refused that.
+        return bytes_per_frame(parse_pixel_format(self.pixel_format())[0], w, h)
 
     def start(self, on_frame: OnFrame, on_encoded: OnFrame = None) -> None:
         self._on_frame = on_frame   # gige delivers raw only; on_encoded is unused (not an encoded source)

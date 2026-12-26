@@ -18,6 +18,22 @@ def test_parse_gige_mono_and_bayer():
     fmt, bits, bayer, packed, color = parse_pixel_format("BayerRG8")
     assert (fmt, bits, bayer, packed, color) == ("GRAY8", 8, "rggb", False, False)
     assert parse_pixel_format("Mono12Packed")[3] is True       # packed flagged
+    for name in ("Mono10", "Mono12", "Mono14"):                # unpacked: two bytes per pixel
+        assert parse_pixel_format(name) == ("GRAY16_LE", 16, None, False, False)
+    assert parse_pixel_format("BayerBG14") == ("GRAY16_LE", 16, "bggr", False, False)
+    assert parse_pixel_format("BayerGR12p") == ("GRAY16_LE", 16, "grbg", True, False)
+    assert parse_pixel_format(None) == parse_pixel_format("Mono8")
+
+
+def test_a_format_nothing_can_carry_is_an_error_that_names_the_choices():
+    # Taken for 8-bit grey, these recorded the first third of an RGB picture, or half of a 16-bit one.
+    for name in ("RGB8", "BGR8", "YUV422_8", "Mono8s", "Mono4p", "BayerXX8", "Bayer8", "Mono20", "yuy2", "nonsense"):
+        try:
+            parse_pixel_format(name)
+        except ValueError as e:
+            assert name in str(e) and "Mono8" in str(e) and "YUY2" in str(e)
+        else:
+            raise AssertionError(f"{name} was accepted")
 
 
 def test_parse_gstreamer_color_passthrough():
@@ -35,6 +51,16 @@ def test_bytes_per_frame_subsampling():
     assert bytes_per_frame("NV12", 100, 100) == 15000
     assert bytes_per_frame("YUY2", 100, 100) == 20000          # 4:2:2 packed = 2x
     assert bytes_per_frame("RGB", 100, 100) == 30000
+
+
+def test_packed_planes_add_up_to_the_frame():
+    from cam_driver.formats import _GST_RAW, packed_planes
+    for fmt in sorted(_GST_RAW):
+        rows, offsets, size = packed_planes(fmt, 854, 482)
+        assert size == bytes_per_frame(fmt, 854, 482), fmt
+        assert len(rows) == len(offsets) and offsets[0] == 0
+    assert packed_planes("GRAY8", 659, 3) == ([659], [0], 1977)
+    assert packed_planes("I420", 853, 480) is None             # half a chroma sample: no one meaning
 
 
 def test_select_encoder_auto_color_is_ffv1():

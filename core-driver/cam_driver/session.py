@@ -68,13 +68,18 @@ class PushResult(Enum):
     SKIPPED = "skipped"    # not a loss: the session is closing, or waiting for a sync point
 
 
-def _wrap_buffer(payload: FramePayload, pts: int, frame_id: int, tail=None):
+def _wrap_buffer(payload: FramePayload, pts: int, frame_id: int, tail=None, layout=None):
     """One recorder buffer. `tail` (recorder.ChromaBlock) turns a luma plane into a whole NV12 frame by
-    appending the shared chroma block as a second memory -- no copy of either here."""
+    appending the shared chroma block as a second memory -- no copy of either here. `layout`
+    (video_layout.FrameLayout) tells GStreamer where the rows of an unpadded frame are."""
     if isinstance(payload, GstFrame):
         buf = payload.to_buffer(pts, frame_id)
+        if layout is not None:
+            layout.describe(buf, len(payload))
         return tail.tail(buf) if tail is not None else buf
     buf = Gst.Buffer.new_wrapped(payload)
+    if layout is not None:
+        layout.describe(buf, len(payload))
     if tail is not None:
         buf = tail.tail(buf)
     buf.pts = pts
@@ -102,6 +107,7 @@ class RecordingSession:
     # and the exact size the frame in front of it must have. None = frames are pushed as they are.
     feed_tail = None
     feed_luma_bytes = 0
+    feed_layout = None        # video_layout.FrameLayout of the frames pushed; None for encoded ones and NV12
     # (session) -> None on the main loop: a stream-copied camera changed its parameter sets (pipeline
     # sets it). The muxer cannot follow that, so this session takes nothing more and a new one must open.
     on_format_change: Optional[Callable] = None
@@ -134,6 +140,7 @@ class RecordingSession:
         self._eos_seen = False
         self.frames = 0                           # pushed to the muxer (== sidecar rows)
         self.skipped_awaiting_keyframe = 0
+        self.warnings = 0                         # bus warnings of this session's pipeline
         self.first_pts: Optional[int] = None
         self.first_stamp = None
         self.error: Optional[str] = None
@@ -222,7 +229,8 @@ class RecordingSession:
                     # failure must not escape and kill acquisition/preview/transport.
                     self._record_error(f"sidecar header write failed: {exc}")
                     return PushResult.DROPPED
-            flow = self._appsrc.emit("push-buffer", _wrap_buffer(payload, pts, stamp.frame_id, tail))
+            flow = self._appsrc.emit("push-buffer", _wrap_buffer(payload, pts, stamp.frame_id, tail,
+                                                                       self.feed_layout))
             if flow != Gst.FlowReturn.OK:
                 if self._closing and flow == Gst.FlowReturn.EOS:
                     return PushResult.SKIPPED   # close cancelled a blocked replay push, no row
@@ -335,6 +343,13 @@ class RecordingSession:
         if t == Gst.MessageType.ERROR:
             err, dbg = msg.parse_error()
             self._record_error(f"{err} | {dbg}")
+        elif t == Gst.MessageType.WARNING:
+            # An element that cannot use a frame may only warn and write something else in its place.
+            self.warnings += 1
+            if self.warnings in (1, 10, 100) or self.warnings % 1000 == 0:
+                err, dbg = msg.parse_warning()
+                log.warning("recording session %d: %s | %s (%d warning(s) so far)", self.index, err, dbg,
+                            self.warnings)
         elif t == Gst.MessageType.EOS:
             self._eos_seen = True
         elif t == Gst.MessageType.ELEMENT:

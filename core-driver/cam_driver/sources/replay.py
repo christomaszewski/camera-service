@@ -58,6 +58,7 @@ from ..formats import (FFV1_DECODER, LUMA_COLORIMETRY, encoded_info, parse_pixel
                        select_decoder)
 from ..gst_frame import GstFrame
 from ..timestamps import FrameStamp, TimestampSource
+from ..video_layout import FrameLayout
 from .gstbase import GstPipelineSource
 
 log = logging.getLogger(__name__)
@@ -438,7 +439,8 @@ class ReplaySource(GstPipelineSource):
         elif tile_mode != "off" and self._enc is None:
             w, h = int(hdr["width"]), int(hdr["height"])
             pattern = hdr.get("bayer_pattern") or "rggb"
-            self._untile = lambda b: untile_cfa(b, w, h, mode=tile_mode, pattern=pattern)
+            layout = FrameLayout("GRAY8", w, h)        # the decoder pads the rows of some widths
+            self._untile = lambda b: untile_cfa(layout.pack(b), w, h, mode=tile_mode, pattern=pattern)
             log.info("replay: session %s CFA mode %s/%s -- un-tiling to the original mosaic",
                      self._run.base, tile_mode, pattern)
         self._csv_stamps = self._session_stamps[idx]

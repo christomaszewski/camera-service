@@ -16,10 +16,15 @@ of already-lossy video. See encoded_info + select_encoder.
 from __future__ import annotations
 
 import logging
+import re
 
 log = logging.getLogger(__name__)
 
 _BAYER_MAP = {"RG": "rggb", "GR": "grbg", "GB": "gbrg", "BG": "bggr"}
+
+# The GenICam names whose frames the core can carry: one 8-bit value per pixel, or 10-16 bits in two bytes.
+# The packed variants (Mono12p, Mono12Packed) are recognised so that they can be refused by name.
+_GENICAM = re.compile(r"(?:Mono|Bayer(RG|GR|GB|BG))(8|10|12|14|16)(p|Packed)?")
 
 # GStreamer raw formats accepted verbatim from a source (usb / decoded rtsp).
 _GST_MONO = {"GRAY8", "GRAY16_LE", "GRAY16_BE"}
@@ -108,23 +113,18 @@ def select_decoder(sw_decoder, hw_available=False, mode="auto"):
 
 
 def parse_pixel_format(pixel_format):
-    """Return (gst_format, bits_per_pixel, bayer_pattern, packed, is_color)."""
+    """Return (gst_format, bits_per_pixel, bayer_pattern, packed, is_color). An unknown name is an error:
+    taken for 8-bit grey, as it used to be, it records the wrong part of every frame."""
     pf = pixel_format or "Mono8"
     if pf in _GST_RAW:                        # already a GStreamer raw format (usb / decoded)
         bits = 16 if "16" in pf else 8
         return pf, bits, None, False, pf in _GST_COLOR
-    # GVSP/Aravis style: Mono* / Bayer*
-    bits = 16 if any(tok in pf for tok in ("16", "12", "10")) else 8
-    packed = pf.endswith("p") or "Packed" in pf
-    bayer = _BAYER_MAP.get(pf[5:7].upper()) if pf.startswith("Bayer") and len(pf) >= 7 else None
-    if pf.startswith("Bayer") and bayer is None:
-        # Downstream consequence of losing the pattern: the stream publishes as plain GRAY8/16,
-        # consumers can't debayer, and a bridge told to expect Bayer fails caps negotiation.
-        log.warning("Bayer pixel format %r has an unrecognized CFA pattern; "
-                    "publishing as %s (no debayer downstream)",
-                    pf, "GRAY16_LE" if bits > 8 else "GRAY8")
-    gst_format = "GRAY16_LE" if bits > 8 else "GRAY8"
-    return gst_format, bits, bayer, packed, False
+    m = _GENICAM.fullmatch(pf)
+    if m is None:
+        raise ValueError(f"unsupported pixel format {pixel_format!r}: expected Mono or Bayer(RG|GR|GB|BG) with "
+                         f"8, 10, 12, 14 or 16 bits (e.g. Mono8, BayerRG12), or one of {', '.join(sorted(_GST_RAW))}")
+    bits = 8 if m[2] == "8" else 16              # 10-14 bits travel in a 16-bit container
+    return "GRAY8" if bits == 8 else "GRAY16_LE", bits, _BAYER_MAP.get(m[1]), m[3] is not None, False
 
 
 def bytes_per_frame(gst_format, width, height):
@@ -143,6 +143,27 @@ def bytes_per_frame(gst_format, width, height):
     if gst_format in ("RGBA", "BGRA", "RGBx", "BGRx"):
         return px * 4
     return px                                      # GRAY8 / 8-bit single plane (incl. Bayer8)
+
+
+def packed_planes(gst_format, width, height):
+    """(row bytes per plane, plane offsets, frame size) of a frame whose rows have no padding, or None where
+    the chroma subsampling does not divide the picture evenly and "no padding" has no single meaning."""
+    w, h = int(width), int(height)
+    if gst_format in ("I420", "YV12", "NV12"):
+        if w % 2 or h % 2:
+            return None
+        rows = [(w, h), (w // 2, h // 2), (w // 2, h // 2)] if gst_format != "NV12" else [(w, h), (w, h // 2)]
+    elif gst_format in ("YUY2", "UYVY") and w % 2:
+        return None
+    elif gst_format == "NV24":
+        rows = [(w, h), (2 * w, h)]
+    else:
+        rows = [(bytes_per_frame(gst_format, w, 1), h)]
+    offsets, size = [], 0
+    for row, lines in rows:
+        offsets.append(size)
+        size += row * lines
+    return [row for row, _lines in rows], offsets, size
 
 
 def select_encoder(encoder, bits_per_pixel, is_color=False, encoded=False):

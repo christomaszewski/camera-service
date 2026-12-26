@@ -35,6 +35,8 @@ camera:
 gige:
   camera_id: null          # null = first camera found; pin a serial for multi-camera ("Vendor-12345678")
   pixel_format: Mono8      # Mono8/Bayer*8 = full HW NVENC lossless path; Mono16/Bayer*16 -> FFV1.
+  #                          Also Mono/Bayer 10, 12 and 14, unpacked. A camera set to anything else (packed,
+  #                          RGB8, YUV) is refused at startup rather than recorded wrong.
   #                          Packed formats (Mono10p/12Packed) unsupported. A Bayer format auto-labels
   #                          the ROS topic (bayer_*8) and the webrtc preview debayers it.
   packet_size: 9000        # GVSP packet size; host NIC MTU must be >= this (sudo ip link set <if> mtu 9000)

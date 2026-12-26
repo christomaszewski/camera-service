@@ -119,6 +119,19 @@ def test_raw_frames_from_any_shmsink_arrive_with_arrival_stamps_and_minted_ids()
     writer.stop()
 
 
+def test_a_gstreamer_writer_with_padded_rows_is_not_a_config_mismatch():
+    # 1001 RGB pixels are 3003 bytes; GStreamer writes rows of 3004.
+    socket = _socket()
+    writer = _Writer(socket, width=1001)
+    src = _source(socket, width=1001)
+    c = _Consumer()
+    src.start(c.on_frame)
+    _pump(lambda: c.count() >= 3)
+    assert all(len(d) == 3004 * H for _, d in c.frames[:3])
+    src.stop()
+    writer.stop()
+
+
 def test_header_frames_carry_the_writers_stamp_id_and_provenance():
     socket = _socket()
     writer = _Writer(socket, header=True)

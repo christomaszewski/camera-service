@@ -35,6 +35,7 @@ from gi.repository import Gst
 from .. import transport
 from ..formats import bytes_per_frame, parse_pixel_format
 from ..timestamps import FrameStamp, TimestampSource
+from ..video_layout import FrameLayout
 from .base import SourceConfigChanged
 from .gstbase import GstPipelineSource
 
@@ -55,6 +56,8 @@ class ShmSource(GstPipelineSource):
         self._gst_format = parsed[0]
         self._bayer = parsed[2]                # CFA pattern when the pinned format is Bayer (unixfd caps)
         self._expected = bytes_per_frame(self._gst_format, cfg.width, cfg.height)
+        # A GStreamer writer pads its rows to 4 bytes; others need not. Either is a whole frame.
+        self._sizes = {self._expected, FrameLayout(self._gst_format, cfg.width, cfg.height).size}
         self._reconnect = bool(getattr(cfg, "reconnect", True))
         self._reconnect_timeout_s = float(getattr(cfg, "reconnect_timeout_s", 5.0))
         self._mismatch: str | None = None      # a config mismatch, surfaced by reopen() as fatal
@@ -169,7 +172,7 @@ class ShmSource(GstPipelineSource):
                                   f"{self._gst_format} {self.cfg.width}x{self.cfg.height}")
                 return Gst.FlowReturn.OK
             pixel_offset = transport.HEADER_SIZE
-            if size - pixel_offset != self._expected:
+            if size - pixel_offset not in self._sizes:
                 self._fail_config(f"a header frame carries {size - pixel_offset} pixel bytes, "
                                   f"{self._gst_format} {self.cfg.width}x{self.cfg.height} is {self._expected}")
                 return Gst.FlowReturn.OK
@@ -189,7 +192,7 @@ class ShmSource(GstPipelineSource):
                     return Gst.FlowReturn.OK
                 self._fail_config(what)
                 return Gst.FlowReturn.OK
-            if size != self._expected:
+            if size not in self._sizes:
                 self._fail_config(f"a unixfd frame is {size} bytes, {self._gst_format} "
                                   f"{self.cfg.width}x{self.cfg.height} is {self._expected}")
                 return Gst.FlowReturn.OK
@@ -204,7 +207,7 @@ class ShmSource(GstPipelineSource):
                 self._last_source = TimestampSource.SYSTEM
                 stamp = self._new_stamp(buf)   # a plain unixfdsink writer: arrival, minted id
         else:
-            if size != self._expected:
+            if size not in self._sizes:
                 self._fail_config(f"a raw frame is {size} bytes, {self._gst_format} "
                                   f"{self.cfg.width}x{self.cfg.height} is {self._expected}")
                 return Gst.FlowReturn.OK

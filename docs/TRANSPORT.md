@@ -51,7 +51,8 @@ Rules the writer follows:
   needs PTS on the writer pipeline's running time (above).
 - Raw: exactly the pinned caps, or the core stops: a frame of the wrong size is a CONFIG mismatch
   (`SourceConfigChanged`), logged once with both sizes, and the process exits for a restart with the
-  right `shm:` block — a reopen cannot fix it. Header: geometry and pixel format are checked the same
+  right `shm:` block — a reopen cannot fix it. Rows may be padded to 4 bytes, as GStreamer writes them,
+  or not padded at all; both sizes are right. Header: geometry and pixel format are checked the same
   way; unparseable headers are dropped and counted (is the writer really sending
   `application/x-cam-frame`?). `ts_source` may be any value in `transport.TS_SOURCE_CODE`.
 
