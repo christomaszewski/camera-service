@@ -254,7 +254,7 @@ clock-source change; the sidecar keeps the true stamps).
 ### Dev container (run the producer without a Jetson)
 
 [core-driver/Dockerfile.dev](core-driver/Dockerfile.dev) defaults to Ubuntu 26.04 with pinned
-GStreamer 1.28.9 and Aravis, with no NVIDIA stack. The dev platform uses `cam-dev:dev`,
+GStreamer 1.28.10 and Aravis, with no NVIDIA stack. The dev platform uses `cam-dev:dev`,
 `webrtc-bridge:dev` and `ros2-bridge:dev`, with unixfd transport selected for both bridges.
 It runs fake/live software capture, timestamps, CSV/JSON and FFV1 recording on ARM64 or x86.
 NVENC and physical PTP/chunk timestamps still need Jetson/sensor hardware.
@@ -269,7 +269,7 @@ CAM_DEV_IMAGE=cam-dev:dev ./core-driver/tools/dev_test.sh
 No per-image or transport overrides are required. Dev defaults to host networking so camera
 replay shares the host ROS/Zenoh graph and WebRTC media can reach viewers. Set `CAM_NETWORK=bridge`
 explicitly to use bridge networking; configure reachable router endpoints and WebRTC media routing
-for that mode. See [PLAYBACK.md](docs/PLAYBACK.md#pinned-gstreamer-1288-on-a-development-machine)
+for that mode. See [PLAYBACK.md](docs/PLAYBACK.md#pinned-gstreamer-12810-on-a-development-machine)
 for builds and compatibility options.
 
 For iteration, mount the code live so edits need no rebuild:

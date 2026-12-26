@@ -2,7 +2,7 @@
 
 CI runs on pull requests, pushes to `main` and `jp6-modern`, and manual dispatch. It builds
 the repository's development image for three native Linux runtimes: Ubuntu 22.04 / GStreamer
-1.20, Ubuntu 24.04 / GStreamer 1.24, and Ubuntu 26.04 / pinned GStreamer 1.28.9. None requires
+1.20, Ubuntu 24.04 / GStreamer 1.24, and Ubuntu 26.04 / pinned GStreamer 1.28.10. None requires
 a camera, GPU, ROS stack, external Zenoh router, or saved field recording. Image build caches
 are separate per runtime.
 
@@ -12,7 +12,7 @@ From the repository root, with Docker running:
 
 ```sh
 docker build -f core-driver/Dockerfile.dev -t cam-dev:dev .
-CAM_DEV_IMAGE=cam-dev:dev CAM_EXPECT_GST=1.28.9 bash tools/ci_test.sh
+CAM_DEV_IMAGE=cam-dev:dev CAM_EXPECT_GST=1.28.10 bash tools/ci_test.sh
 
 docker build -f core-driver/Dockerfile.dev --target distro \
   --build-arg BASE=ubuntu:22.04 -t cam-ci:legacy .
