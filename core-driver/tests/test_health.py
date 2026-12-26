@@ -210,6 +210,39 @@ def test_reconnecting_is_an_error_and_a_loss_is_held_as_a_warning():
     assert r.level == OK, "the hold expires"
 
 
+def test_rtp_packets_lost_on_the_way_are_a_warning_and_the_counters_are_published():
+    p, clock, link = _Pipe(), Clock(), {"rtp.packets_lost": 7, "timestamp.clock_offset_s": 0.02}
+    prov = PipelineProvider(p.descriptor, frame_rate=lambda: 25.0, reconnecting=lambda: False,
+                            link_stats=lambda: dict(link), clock=clock)
+
+    def step():
+        p.frames += 25
+        clock.t += 1.0
+        return _stream(prov)
+    r = step()
+    assert r.level == OK and r.values["rtp.packets_lost"] == 7, "what was lost before the first look is old news"
+    assert r.values["timestamp.clock_offset_s"] == 0.02
+    link["rtp.packets_lost"] = 10
+    assert step().message == "3 RTP packet(s) lost in the last 10s"
+    link["rtp.packets_lost"] = 12
+    r = step()
+    assert r.level == WARN and r.message == "5 RTP packet(s) lost in the last 10s"
+    for _ in range(11):
+        r = step()
+    assert r.level == OK
+
+
+def test_video_that_does_not_decode_is_a_warning():
+    p, clock, link = _Pipe(), Clock(), {"decode.no_picture_s": 4.0}
+    prov = PipelineProvider(p.descriptor, frame_rate=lambda: 25.0, reconnecting=lambda: False,
+                            link_stats=lambda: dict(link), clock=clock)
+    assert _stream(prov).level == OK
+    link["decode.no_picture_s"] = 12.0
+    p.frames, clock.t = 25, clock.t + 1
+    r = _stream(prov)
+    assert r.level == WARN and "none has decoded for 12s" in r.message
+
+
 def test_a_paused_playback_is_idle_not_stalled():
     p, clock = _Pipe(), Clock()
     pb = type("PB", (), {"state": "paused"})()
@@ -245,6 +278,30 @@ def test_recording_levels():
     p.recording_enabled = False
     r = _recording(prov)
     assert r.level == OK and r.message == "disabled" and "disk.free_pct" not in r.values
+
+
+def test_a_recording_that_waits_for_a_keyframe_says_it_is_not_recording():
+    p, clock = _Pipe(), Clock()
+    prov = _provider(p, clock)
+    p.state = "active"
+    p.recording = {"index": 1, "frames": 0, "skipped_awaiting_keyframe": 0, "output_dir": "/"}
+
+    def after(seconds, frames=0, skipped=0):
+        clock.t += seconds
+        p.recording = dict(p.recording, frames=p.recording["frames"] + frames,
+                           skipped_awaiting_keyframe=p.recording["skipped_awaiting_keyframe"] + skipped)
+        return _recording(prov)
+    assert after(1, skipped=25).level == OK
+    assert after(4, skipped=100).level == OK, "an ordinary keyframe interval"
+    r = after(3, skipped=75)
+    assert r.level == WARN and r.message.startswith("NOT RECORDING: no keyframe from the camera for 7s")
+    assert after(30, skipped=750).level == ERROR
+    assert after(1, frames=25).level == OK, "the keyframe came"
+    assert after(60).level == OK, "no frames at all is a stall: `stream` reports that"
+    after(1, frames=25)
+    assert after(8, skipped=200).level == WARN, "and again after a reconnect"
+    p.recording = dict(p.recording, index=2, frames=0, skipped_awaiting_keyframe=0)
+    assert after(1).level == OK, "a new session starts over"
 
 
 # ---- the monitor ---------------------------------------------------------------------
@@ -725,6 +782,9 @@ class _Source:
 
     def genicam(self):
         return self._gc
+
+    def link_stats(self):
+        return {}
 
 
 class _Lifecycle:

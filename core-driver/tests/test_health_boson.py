@@ -252,6 +252,9 @@ class _Src:
     def genicam(self):
         return None
 
+    def link_stats(self):
+        return {}
+
 
 class _Pipe:
     source = _Src()

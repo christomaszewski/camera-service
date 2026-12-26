@@ -48,6 +48,10 @@ DEFAULT_LIMITS = {
 }
 
 LOSS_HOLD_S = 10.0   # a frame loss keeps `stream` at WARN this long, so a 1 Hz viewer can't miss it
+# An open recording that waits this long for a keyframe is recording nothing: WARN, then ERROR. (The longest
+# keyframe interval met so far is 20 s; a stream with none at all would otherwise look healthy for ever.)
+KEYFRAME_WAIT_WARN_S = 5.0
+KEYFRAME_WAIT_ERROR_S = 30.0
 
 
 def health_key(vehicle: str, instance: str) -> str:
@@ -246,6 +250,7 @@ class PipelineProvider:
     def __init__(self, descriptor: Callable[[], dict], *, frame_rate: Callable[[], float],
                  reconnecting: Callable[[], bool], playback=None,
                  timestamp_source: Callable[[], str] = lambda: "",
+                 link_stats: Callable[[], dict] = dict,
                  output_dir: str = "", stall_after_s: float = 5.0,
                  loss_hold_s: float = LOSS_HOLD_S, clock: Callable[[], float] = time.monotonic):
         self._descriptor = descriptor
@@ -253,6 +258,7 @@ class PipelineProvider:
         self._reconnecting = reconnecting
         self._playback = playback
         self._ts_source = timestamp_source
+        self._link_stats = link_stats
         self._output_dir = output_dir
         self._stall_after_s = stall_after_s
         self._loss_hold_s = loss_hold_s
@@ -262,11 +268,15 @@ class PipelineProvider:
         self._prev_loss = None       # (source_gaps, frames_missing, enqueue_failures) at the previous poll
         self._last_loss_t = None
         self._lost_recent = 0        # frames lost inside the hold window
+        self._prev_packets_lost = None   # rtp.packets_lost at the previous poll
+        self._last_packet_loss_t = None
+        self._packets_lost_recent = 0
+        self._key_wait = None        # (session, its frames, its skipped, since when): see _keyframe_wait
 
     def poll(self) -> List[Report]:
         now = self._clock()
         d = self._descriptor()
-        return [self._stream(now, d.get("health") or {}), self._recording(d)]
+        return [self._stream(now, d.get("health") or {}), self._recording(now, d)]
 
     # ---- stream ------------------------------------------------------------
     def _stream(self, now: float, h: dict) -> Report:
@@ -289,6 +299,7 @@ class PipelineProvider:
         ts = self._ts_source()
         if ts:
             values["timestamp.source"] = ts
+        values.update(self._link_stats())
 
         loss = (int(h.get("source_gaps", 0)), int(h.get("frames_missing", 0)),
                 int(h.get("enqueue_failures", 0)))
@@ -299,6 +310,16 @@ class PipelineProvider:
             self._lost_recent += max(lost, 1)
             self._last_loss_t = now
         self._prev_loss = loss
+        # Network loss (RTSP). The frame ids of such a source are counted here, not by the camera, so they
+        # have no gaps: a packet that never came shows as a damaged picture, in this counter only.
+        packets_lost = values.get("rtp.packets_lost")
+        if packets_lost is not None:
+            if self._prev_packets_lost is not None and packets_lost > self._prev_packets_lost:
+                if self._last_packet_loss_t is None or now - self._last_packet_loss_t > self._loss_hold_s:
+                    self._packets_lost_recent = 0
+                self._packets_lost_recent += packets_lost - self._prev_packets_lost
+                self._last_packet_loss_t = now
+            self._prev_packets_lost = packets_lost
 
         pb_state = getattr(self._playback, "state", None) if self._playback is not None else None
         if pb_state is not None:
@@ -315,10 +336,25 @@ class PipelineProvider:
         if self._last_loss_t is not None and now - self._last_loss_t <= self._loss_hold_s:
             return Report("stream", WARN, f"{self._lost_recent} frame(s) lost in the last "
                                           f"{self._loss_hold_s:.0f}s", values=values)
+        if self._last_packet_loss_t is not None and now - self._last_packet_loss_t <= self._loss_hold_s:
+            return Report("stream", WARN, f"{self._packets_lost_recent} RTP packet(s) lost in the last "
+                                          f"{self._loss_hold_s:.0f}s", values=values)
+        no_picture = values.get("decode.no_picture_s") or 0
+        if no_picture > self._stall_after_s:
+            return Report("stream", WARN, f"video is arriving but none has decoded for {no_picture:.0f}s (waiting "
+                                          f"for a keyframe?); consumers get no frames", values=values)
         return Report("stream", OK, rate, values=values)
 
     # ---- recording ---------------------------------------------------------
-    def _recording(self, d: dict) -> Report:
+    def _keyframe_wait(self, now: float, rec: dict) -> float:
+        """Seconds the open session has been taking nothing because every frame offered is one it cannot
+        start on (stream-copy, before the first keyframe or after a reconnect). 0 when it is not waiting."""
+        session, frames, skipped = rec.get("index"), rec.get("frames"), rec.get("skipped_awaiting_keyframe") or 0
+        if self._key_wait is None or self._key_wait[:2] != (session, frames):
+            self._key_wait = (session, frames, skipped, now)
+        return now - self._key_wait[3] if skipped > self._key_wait[2] else 0.0
+
+    def _recording(self, now: float, d: dict) -> Report:
         enabled = bool(d.get("recording_enabled", False))
         state = d.get("state", "")
         values = {"state": state, "enabled": enabled}
@@ -331,6 +367,11 @@ class PipelineProvider:
         values.update(self._disk(rec.get("output_dir") or self._output_dir))
         if rec.get("error"):
             return Report("recording", ERROR, f"session error: {rec['error']}", values=values)
+        wait = self._keyframe_wait(now, rec) if rec else 0.0
+        if wait > KEYFRAME_WAIT_WARN_S:
+            return Report("recording", ERROR if wait > KEYFRAME_WAIT_ERROR_S else WARN,
+                          f"NOT RECORDING: no keyframe from the camera for {wait:.0f}s (shorten its keyframe "
+                          f"interval, or set recording.encoder to re-encode)", values=values)
         if d.get("last_error"):
             return Report("recording", WARN, str(d["last_error"]), values=values)
         return Report("recording", OK, "recording" if state == "active" else state, values=values)
@@ -585,7 +626,7 @@ class HealthMonitor:
         providers = [PipelineProvider(
             lifecycle.descriptor, frame_rate=lambda: pipeline.frame_rate,
             reconnecting=lambda: pipeline.reconnecting, playback=getattr(source, "playback", None),
-            timestamp_source=ts_source, output_dir=cfg.recording.output_dir,
+            timestamp_source=ts_source, link_stats=source.link_stats, output_dir=cfg.recording.output_dir,
             stall_after_s=h.stall_after_s)]
         monitor = cls(providers, instance=instance, limits=h.limits, interval_s=h.interval_s,
                       stale_after_s=h.stale_after_s, file_path=file_path)
