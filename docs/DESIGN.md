@@ -238,7 +238,13 @@ Aravis stream ─► [feeder: read frame_id + PTP ChunkTimestamp; set PTS = ts�
   ungated session's segment 00000 would start on P-frames no decoder can render. Finalization is a
   bounded *synchronous* drain on the main loop (data flow lives in GStreamer threads, so the
   transport never stalls) — it removes the quit-vs-drain race instead of coordinating it, and keeps the
-  clean-stop chain inside the supervisor's `CORE_STOP_GRACE_S`. A recorder ERROR ends the *session*,
+  clean-stop chain inside the supervisor's `CORE_STOP_GRACE_S`. **A recording disk that stops answering
+  cannot hold up a stop**: a write to it blocks inside the kernel and cannot be cancelled, so each session
+  is closed on a thread of its own and given up on after `SESSION_CLOSE_S` (9 s). `deactivate` then
+  reports the session as truncated, with an error; `activate` is refused until that thread returns; a stop
+  goes on to release the camera, spends what is left of its budget waiting for the disk, and exits 1 if it
+  never came back. The sidecar JSON is replaced, never rewritten in place, so a disk that is full at close
+  leaves the header written at the start. A recorder ERROR ends the *session*,
   not the process — unless the deployment has no control plane and booted active, where nothing could
   ever re-activate it and today's "disk full must not look clean" non-zero exit is kept. Boot state:
   `control.initial_state` (default `active`, so every existing config and smoke is unchanged);

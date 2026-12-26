@@ -434,12 +434,20 @@ def test_run_aborts_when_the_boot_hook_fails():
 
 
 def test_session_drain_fits_inside_the_core_stop_budget():
-    # A cross-file invariant: the worst clean-stop chain is the larger of the force-quit timer and
-    # (session EOS drain + sidecar join), then the reconnect join, then the device release -- and it
-    # has to fit inside the supervisor's CORE_STOP_GRACE_S or kill() lands mid-finalization.
+    # A cross-file invariant: the worst stop -- the larger of the force-quit timer and the session close,
+    # then the health thread, the main pipeline, the reconnect join and the device release -- has to fit
+    # inside the supervisor's CORE_STOP_GRACE_S, or kill() lands before the camera is released.
+    import inspect
+    from cam_driver.health import HealthMonitor
+    from cam_driver.pipeline import _PIPELINE_NULL_S, _STUCK_SOURCE_S, STOP_BUDGET_S
+    from cam_driver.session import SESSION_BEGIN_CLOSE_S, SESSION_CLOSE_S
     from supervisor import CORE_STOP_GRACE_S
-    worst = max(5.0, SESSION_DRAIN_S + 5.0) + _RECONNECT_JOIN_S
-    assert worst < CORE_STOP_GRACE_S, (worst, CORE_STOP_GRACE_S)
+    after = (inspect.signature(HealthMonitor.stop).parameters["timeout_s"].default
+             + _PIPELINE_NULL_S + _RECONNECT_JOIN_S)
+    hung_disk = max(5.0, SESSION_CLOSE_S) + after
+    hung_feeder = max(5.0, SESSION_BEGIN_CLOSE_S + _STUCK_SOURCE_S) + after + _STUCK_SOURCE_S
+    assert max(hung_disk, hung_feeder) <= STOP_BUDGET_S <= CORE_STOP_GRACE_S - 2, (hung_disk, hung_feeder)
+    assert SESSION_CLOSE_S > SESSION_DRAIN_S, "a slow drain still leaves time to write the sidecar"
     assert SESSION_DRAIN_S <= 5.0, "keep the session drain inside the process-level 5 s convention"
 
 

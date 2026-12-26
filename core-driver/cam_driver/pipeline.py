@@ -57,6 +57,7 @@ from gi.repository import GLib, Gst
 from . import gray16_split
 from . import recorder as rec
 from . import transport
+from . import bounded
 from . import recording_settings as settings
 from .config import unique_run_prefix
 from .consumers import TransportConsumers
@@ -64,7 +65,7 @@ from .dropstats import DropStats
 from .formats import bytes_per_frame, parse_pixel_format
 from .gst_frame import FramePayload, GstFrame
 from .lifecycle import ACTIVATING, ACTIVE, DEACTIVATING, INACTIVE
-from .session import SESSION_DRAIN_S, PushResult, RecordingSession
+from .session import SESSION_CLOSE_S, SESSION_DRAIN_S, PushResult, RecordingSession, SessionClose
 from .sidecar import SidecarHeader
 from .sources.base import SourceConfigChanged
 from .timestamps import FrameStamp
@@ -109,6 +110,15 @@ _PTS_MEMO_FRAMES = 256
 # the whole stop chain stops fitting inside CORE_STOP_GRACE_S and the supervisor's kill() lands
 # mid-finalization again (truncated .mkv, unreleased control privilege).
 _RECONNECT_JOIN_S = 5.0
+
+# How long shutdown waits for the main pipeline to reach NULL (milliseconds, unless a sink is stuck).
+# The device is released after it, and must be released whatever a sink does.
+_PIPELINE_NULL_S = 2.0
+# ... and for the source to stop and to close when its feed thread is known to hang in the recorder.
+_STUCK_SOURCE_S = 2.0
+# The whole stop, as the supervisor's CORE_STOP_GRACE_S allows it with something to spare. What is left
+# of it once the device is released goes to a recording whose disk may still come back (main.py).
+STOP_BUDGET_S = 18.0
 
 # Health-tick period. Also the window the stall check reasons over: no frames for this long, with no
 # reconnect in progress, is a stall rather than an idle.
@@ -166,6 +176,9 @@ class CapturePipeline:
         self._unixfd_path = None
         self._fd_alloc = None              # GstAllocators.FdAllocator -> memfd buffers for unixfd
         self._consumers: Optional[TransportConsumers] = None   # who reads the plugin endpoint
+        self.stop_began = 0.0              # time.monotonic() when the stop started
+        self._source_stuck = False         # its feed thread hangs in the recorder: never wait for it
+        self._closing: Optional[SessionClose] = None   # a close that was given up on; may still finish
         self._unixfd_pool = False          # GStreamer 1.28 can pool/copy ordinary GstFrame buffers
         self._GstAllocators = None
         self._tile_mode = "off"            # off | plain | green_diff | rct (recording.bayer_tile)
@@ -1106,6 +1119,11 @@ class CapturePipeline:
             return {"ok": False, "error": "stopping", "state": self._lifecycle}
         if self._session is not None:
             return {"ok": False, "error": "already recording", "state": self._lifecycle}
+        if self._closing is not None and self._closing.running:
+            # Opening files on that disk would hang this thread, which runs the whole service.
+            return {"ok": False, "error": "the previous recording is still being closed; its disk is probably "
+                                          "not responding", "state": self._lifecycle}
+        self._closing = None
         self._lifecycle = ACTIVATING
         self._session_seq += 1
         try:
@@ -1158,7 +1176,7 @@ class CapturePipeline:
         return self._last_result
 
     def deactivate(self, wait_eos: bool = True) -> dict:
-        """Finalize the open session (main loop; blocks for at most the drain budget). The session is
+        """Finalize the open session (main loop; blocks for at most SESSION_CLOSE_S). The session is
         unpublished BEFORE it starts closing, so the feeders stop seeing it first."""
         sess = self._session
         if sess is None:
@@ -1215,16 +1233,26 @@ class CapturePipeline:
         }
 
     def _close_session_sync(self, sess, wait_eos: bool) -> dict:
-        """begin_close + finish_close, bounded by SESSION_DRAIN_S when the EOS is worth waiting for
-        (a session that already ERRORed may never deliver one)."""
-        sess.begin_close()
+        closing = SessionClose(sess)
+        closing.begin()
+        return self._finish_session_close(closing, wait_eos)
+
+    def _finish_session_close(self, closing: SessionClose, wait_eos: bool) -> dict:
+        """The rest of a close that has begun. The EOS is waited for (SESSION_DRAIN_S) when it is worth
+        it: a session that already ERRORed may never deliver one."""
+        sess = closing.sess
         window = getattr(sess, "health_window", None)
         if window is not None and self.health is not None:
             try:
                 sess.health_summary = self.health.close_window(window)
             except Exception as e:   # noqa: BLE001
                 log.warning("health summary for session %d lost: %s", sess.index, e)
-        info = sess.finish_close(SESSION_DRAIN_S if wait_eos else 0.0, self.drops.summary())
+        info = closing.finish(SESSION_DRAIN_S if wait_eos else 0.0, self.drops.summary())
+        if info is None:
+            self._closing = closing
+            info = {**sess.describe(final=True), "truncated": True}
+            info["error"] = info["error"] or (f"the recording did not close within {SESSION_CLOSE_S:.0f}s; its "
+                                              "disk is probably not responding")
         where = f"{sess.path_base}-*"
         if info.get("error"):
             log.error("recording session %d closed on an error: %s (%d frame(s), %d segment(s) -> %s)",
@@ -1284,6 +1312,7 @@ class CapturePipeline:
         if self._stopping:
             return
         self._stopping = True
+        self.stop_began = time.monotonic()
         self._stop_event.set()   # wake the reconnect backoff, if one is in progress
         log.info("stop requested: stopping acquisition + finalizing the recording")
         # Armed BEFORE the bounded, blocking session drain below, so the worst case is the larger of
@@ -1293,16 +1322,26 @@ class CapturePipeline:
         if sess is not None:
             self._session = None
             self._lifecycle = DEACTIVATING
-            sess.begin_close()   # recorder EOS first, so its drain overlaps the main pipeline's
+            closing = SessionClose(sess)
+            closing.begin()   # recorder EOS first, so its drain overlaps the main pipeline's
         # Replay's reader NULL transition joins its feed callback. Cancel a blocked recorder
         # push before waiting for that callback, while leaving accepted frames queued to drain.
-        self.source.stop()
+        self._stop_source(closing if sess is not None else self._closing)
         for src in (self.appsrc, self.transport_src, self.unixfd_src):
             if src is not None:
                 src.emit("end-of-stream")
         if sess is not None:
-            self._last_result = self._close_session_sync(sess, wait_eos=True)
+            self._last_result = self._finish_session_close(closing, wait_eos=True)
             self._lifecycle = INACTIVE
+
+    def _stop_source(self, closing: Optional[SessionClose]) -> None:
+        """Stopping a source joins its feed thread, which may hang in the recorder's disk: `closing` is
+        the last session's close, if there was one."""
+        self._source_stuck = closing is not None and closing.stuck and closing.running
+        if self._source_stuck:
+            bounded.run(self.source.stop, _STUCK_SOURCE_S, "stopping the source")
+        else:
+            self.source.stop()
 
     def _force_quit(self) -> bool:
         log.warning("EOS did not drain within 5s; forcing stop (recording may be truncated)")
@@ -1547,6 +1586,8 @@ class CapturePipeline:
     def shutdown(self) -> None:
         log.info("shutting down (pushed %d frames)", self._n_pushed)
         stop_source = not self._stopping   # error/EOS path that didn't go through request_stop
+        if stop_source:
+            self.stop_began = time.monotonic()
         self._stopping = True
         self._stop_event.set()   # wake a reconnect backoff so the worker can exit and be joined
         if self.health is not None:
@@ -1559,17 +1600,23 @@ class CapturePipeline:
             # Only reachable when the MAIN pipeline errored (its bus handler quits the loop without
             # request_stop): a transport-sink failure must not truncate a healthy recording.
             self._session = None
-            sess.begin_close()   # wake a blocked replay push before source.stop joins the feeder
+            closing = SessionClose(sess)
+            closing.begin()   # wake a blocked replay push before source.stop joins the feeder
         if stop_source:
-            self.source.stop()
+            self._stop_source(closing if sess is not None else self._closing)
         if sess is not None:
-            self._last_result = self._close_session_sync(sess, wait_eos=True)
+            self._last_result = self._finish_session_close(closing, wait_eos=True)
             self._lifecycle = INACTIVE
         if self.pipeline:
-            self.pipeline.set_state(Gst.State.NULL)
+            bounded.run(lambda: self.pipeline.set_state(Gst.State.NULL), _PIPELINE_NULL_S,
+                        "stopping the main pipeline")
         self._join_reconnect()   # must precede close(): a late reopen would re-take the device
         try:
-            self.source.close()   # surrender the device (GigE: control privilege) deterministically
+            # surrender the device (GigE: control privilege) deterministically
+            if self._source_stuck:
+                bounded.run(self.source.close, _STUCK_SOURCE_S, "closing the source")
+            else:
+                self.source.close()
         except Exception as e:    # noqa: BLE001 -- shutdown must finish regardless
             log.warning("source close: %s", e)
         s = self.drops.summary()

@@ -36,9 +36,10 @@ RESTART_MAX = 5          # give up after this many rapid restarts ...
 RESTART_RESET_S = 30.0   # ... unless the plugin stayed up at least this long
 STARTUP_STAGGER_S = 2.0  # let the core bring up its endpoints before plugins attach
 
-# Stop budgets, PER SERVICE CLASS. The core's clean-stop chain is a stack of timers -- up to 5 s for
-# the EOS drain (pipeline._force_quit), then the NULL transition, then the device release (GigE
-# control privilege), then up to 5 s joining the sidecar writer -- so a single 10 s budget shared
+# Stop budgets, PER SERVICE CLASS. The core's clean-stop chain is a stack of timers -- closing the
+# recording (session.SESSION_CLOSE_S; a hung disk uses all of it), the health thread, the main
+# pipeline's NULL transition, a reconnect in flight, then the device release (GigE control
+# privilege); pipeline.STOP_BUDGET_S is the sum -- so a single 10 s budget shared
 # across every child could not cover it, and `kill()` landed mid-finalization: a truncated .mkv AND
 # an unreleased control privilege the camera then holds until its heartbeat timeout. That is the
 # exact incident docker-compose.yml's `stop_grace_period: 25s` was raised for, and it was

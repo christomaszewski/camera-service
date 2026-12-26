@@ -25,13 +25,14 @@ except (ImportError, ValueError):
     class CameraError(Exception):
         pass
 
+from cam_driver import bounded
 from cam_driver.config import (health_file, hold_on_finish, lifecycle_state_file, load_config,
                                resolve_input_path, resolve_recording_dir)
 from cam_driver.control_zenoh import (ZenohControl, lifecycle_key, playback_key, vehicle_id,
                                       zenoh_connect_endpoints)
 from cam_driver.health import HealthMonitor, health_key
 from cam_driver.lifecycle import ACTIVE, Lifecycle
-from cam_driver.pipeline import CapturePipeline
+from cam_driver.pipeline import STOP_BUDGET_S, CapturePipeline
 from cam_driver.sources import make_source
 
 
@@ -178,6 +179,13 @@ def main(argv=None) -> int:
 
     pipe.run(on_playing=_on_playing)   # its shutdown() stops health before releasing the source
     control.close()   # the error/EOS paths that never went through _stop
+    late = bounded.overdue(until=pipe.stop_began + STOP_BUDGET_S)
+    if late:
+        # A thread is still inside a call that does not return (a disk that stopped answering). The
+        # camera was released long ago, but interpreter shutdown would touch what that thread holds.
+        log.error("leaving without waiting for: %s", ", ".join(late))
+        logging.shutdown()
+        os._exit(1)
     if pipe.had_error:
         log.error("exited after a pipeline error")   # disk full / encoder failure / fatal source change
         return 1

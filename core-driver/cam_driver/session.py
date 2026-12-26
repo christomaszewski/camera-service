@@ -24,6 +24,9 @@ cancelled by EOS is skipped (not a drop), and queued frames still drain. The bus
 GLib main loop; a session ERROR is reported through on_error on the NEXT loop iteration (never
 from inside the bus dispatch, so the close path may remove the watch), ends the session, and
 leaves the process running -- a recorder that dies must not take the transport with it.
+
+Closing writes to the recording disk, and a disk that stops answering blocks whoever asked. So a
+session is closed on a thread of its own (SessionClose) and given up on after SESSION_CLOSE_S.
 """
 from __future__ import annotations
 
@@ -39,6 +42,7 @@ import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import GLib, Gst
 
+from . import bounded
 from .dropstats import DropStats
 from .gst_frame import FramePayload, GstFrame
 from .keyframe import is_sync_point, parse_caps_kind, stream_identity
@@ -50,6 +54,12 @@ log = logging.getLogger(__name__)
 # finalize). The same 5 s the process-level EOS drain (pipeline._force_quit) allows; both sit inside
 # the supervisor's CORE_STOP_GRACE_S, which sits inside compose's stop_grace_period -- keep in step.
 SESSION_DRAIN_S = 5.0
+# ... and how long the whole close may take: the drain, then the NULL transition, the CSV and the JSON,
+# all of which wait for the recording disk.
+SESSION_CLOSE_S = 9.0
+# begin_close only waits for the push in flight. One that takes this long hangs on the disk itself (the
+# sidecar header is written on the feed thread), and so will everything after it.
+SESSION_BEGIN_CLOSE_S = 3.0
 
 
 class PushResult(Enum):
@@ -251,7 +261,8 @@ class RecordingSession:
     def finish_close(self, timeout_s: float, drops_now: dict) -> dict:
         """Wait (bounded) for the EOS to drain so splitmuxsink finalizes the open segment, set NULL --
         on EVERY path, because NULL is what releases the encoder (an NVENC session is a budgeted
-        resource) -- then close the sidecar and attest the session in its JSON. Main-loop thread."""
+        resource) -- then close the sidecar and attest the session in its JSON. Everything after the
+        drain waits for the disk for as long as that takes: call it through SessionClose."""
         if self._bus is not None:
             self._bus.remove_signal_watch()   # the watch must not race timed_pop for the EOS message
         if self._pipeline is not None:
@@ -387,3 +398,49 @@ class RecordingSession:
                 "files": list(self.segments),
             })
         return d
+
+
+class SessionClose:
+    """begin_close + finish_close of one session, on a thread of its own, with a deadline from here on.
+
+    When the deadline passes the caller goes on without the session. Its thread keeps waiting: if the
+    disk answers again while the process still runs, the files are finalized then, and until then
+    `running` says that the encoder and the files are still in use."""
+
+    def __init__(self, sess):
+        self.sess = sess
+        self.stuck = False        # the feed thread hangs inside push(): do not wait for the source either
+        self._deadline = time.monotonic() + SESSION_CLOSE_S
+        self._begun, self._go = threading.Event(), threading.Event()
+        self._finish: Optional[Callable] = None
+        self._given_up = False
+        self._call = bounded.Call(self._run, f"closing recording session {sess.index}")
+
+    def _run(self):
+        try:
+            self.sess.begin_close()
+        finally:
+            self._begun.set()
+        self._go.wait()
+        info = self._finish()
+        if self._given_up:
+            log.warning("recording session %d: the disk answered again; closed late", self.sess.index)
+        return info
+
+    @property
+    def running(self) -> bool:
+        return self._call.running
+
+    def begin(self) -> bool:
+        """Returns once the session takes no more frames, and no push is in flight. False: it hangs."""
+        self.stuck = not self._begun.wait(SESSION_BEGIN_CLOSE_S)
+        return not self.stuck
+
+    def finish(self, timeout_s: float, drops_now: dict) -> Optional[dict]:
+        """finish_close's result, or None when the deadline passed without one."""
+        self._finish = lambda: self.sess.finish_close(timeout_s, drops_now)
+        self._go.set()
+        if not self._call.wait(0.0 if self.stuck else self._deadline - time.monotonic()):
+            self._given_up = True
+            return None
+        return self._call.result
