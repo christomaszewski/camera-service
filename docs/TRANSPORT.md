@@ -16,6 +16,10 @@ the other side goes away.
 | plugin transport, JP7 | `/tmp/cam/unixfd` | native `video/x-raw` over `unixfdsink` | caps on the socket; frame id in `.offset`, capture time in `.offset_end` |
 | raw endpoint (optional) | `/tmp/cam/raw` | `video/x-raw` | pixels only |
 
+A `unixfd` buffer's PTS is the time it was published, on the clock both processes share: a consumer
+drops what is stamped before its own start (`unixfdsrc` from GStreamer 1.28.10 on). It is for playout;
+the capture time is in `.offset_end`.
+
 The core owns these sockets (it clears stale ones at build), a consumer is the client: it mounts the
 instance's `cam_<name>_sock` volume, runs with `ipc: host` (the shm plugin moves pixels through
 `/dev/shm`; the socket only carries control), and reconnects when the core restarts.
@@ -43,6 +47,8 @@ Rules the writer follows:
   if it does not exist (`docker volume create cam_<name>_sock`); whichever side starts first may.
 - `shmsink wait-for-connection=false` (the core may not be up yet) and a `shm-size` that holds a few
   frames. `sync=true` when the frames come from a real clock, `false` for an as-fast-as-possible render.
+- `unixfd`: the core ignores the PTS, so any will do. Another `unixfdsrc` reader of the same socket
+  needs PTS on the writer pipeline's running time (above).
 - Raw: exactly the pinned caps, or the core stops: a frame of the wrong size is a CONFIG mismatch
   (`SourceConfigChanged`), logged once with both sizes, and the process exits for a restart with the
   right `shm:` block — a reopen cannot fix it. Header: geometry and pixel format are checked the same

@@ -216,6 +216,7 @@ class _UnixfdWriter:
                                          f'! unixfdsink socket-path="{socket}" sync=false')
         self.src = self.pipeline.get_by_name("src")
         self.nbytes = width * height * 3
+        self.pts_step = 50_000_000
         self.pipeline.set_state(Gst.State.PLAYING)
 
     def push(self, frame_id: int, ts_ns: int, *, fill: int = 7, stamped: bool = True) -> None:
@@ -225,7 +226,7 @@ class _UnixfdWriter:
         mem = self.GA.FdAllocator.alloc(self.alloc, fd, self.nbytes, self.GA.FdMemoryFlags.NONE)
         buf = Gst.Buffer.new()
         buf.insert_memory(-1, mem)
-        buf.pts = frame_id * 50_000_000
+        buf.pts = frame_id * self.pts_step
         if stamped:
             buf.offset = frame_id
             buf.offset_end = ts_ns
@@ -279,6 +280,22 @@ def test_unixfd_frames_self_describe_and_carry_the_writers_id_and_stamp_in_the_o
     assert all(st.source == TimestampSource.SYSTEM for st in late) and late[1].frame_id == late[0].frame_id + 1
     assert src.active_timestamp_source == "system"
     assert src.is_disconnected() is False
+    src.stop()
+    writer.stop()
+
+
+def test_unixfd_frames_stamped_before_the_reader_started_still_arrive():
+    # GStreamer >= 1.28.10 drops them in unixfdsrc: a writer on a slow or reset clock was never heard.
+    if not _unixfd_available():
+        return
+    socket = _socket()
+    writer = _UnixfdWriter(socket)
+    writer.pts_step = 1
+    time.sleep(0.2)
+    src = _source(socket, framing="unixfd")
+    c = _Consumer()
+    src.start(c.on_frame)
+    _push_until(writer, src, c, 3, 0, 1_700_000_000_000_000_000, limit=40)
     src.stop()
     writer.stop()
 

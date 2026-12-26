@@ -123,6 +123,14 @@ class ShmSource(GstPipelineSource):
         return f"{src} ! {caps} ! {raw_sink}"
 
     # ---- liveness ----------------------------------------------------------
+    def _configure_pipeline(self) -> None:
+        """A writer may stamp from its first frame or from a clock that jumps back, and unixfdsrc
+        (GStreamer >= 1.28.10) drops what is older than this pipeline's start. Its PTS is not used here
+        (_on_raw reads the offsets, or takes arrival), so the pipeline starts at clock time 0."""
+        if self._unixfd:
+            self._pipeline.set_start_time(Gst.CLOCK_TIME_NONE)
+            self._pipeline.set_base_time(0)
+
     def is_disconnected(self) -> bool:
         if self._mismatch is not None:
             return True   # reopen() turns it into the legible fatal

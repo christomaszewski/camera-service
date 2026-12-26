@@ -91,6 +91,8 @@ _PUB_QUEUE_FRAMES = 8    # best-effort publish feeds (transport/unixfd): drop ea
 # the rebase on it would collapse exactly the gaps this threshold exists to preserve. Revisit if a
 # deployment must record across minute-long outages with an honest timeline.
 _MAX_PTS_JUMP_NS = 60 * 1_000_000_000
+# How far the plugin transport's timeline may fall behind the pipeline clock (_transport_pts).
+_MAX_TRANSPORT_LAG_NS = 1_000_000_000
 
 # Per-frame PTS memo depth. Only needs to span the lag between the two callbacks of a stream-copy
 # source (decode branch vs encoded branch); 256 frames is seconds of slack at any real frame rate.
@@ -646,6 +648,11 @@ class CapturePipeline:
         if not self._stream_copy:
             self._account(stamp)   # raw / re-encode: THIS path is the recording feed
 
+    def _running_time(self) -> Optional[int]:
+        """The consumer pipeline's running time now; None before it plays."""
+        t = self.pipeline.get_current_running_time() if self.pipeline is not None else Gst.CLOCK_TIME_NONE
+        return None if t == Gst.CLOCK_TIME_NONE else t
+
     def _transport_pts(self, pts: int, *, held: bool) -> int:
         """Preview PTS advances with elapsed wall time for finite/playback sources, independent
         of historical capture time, playback speed and gaps. Live sources retain source timing.
@@ -661,22 +668,33 @@ class CapturePipeline:
 
         Using wall time for BOTH held and real playback frames avoids adding a recorded gap
         again after held frames already filled it. The recording feed and camsrc keep the plain
-        source PTS (_pts_for); capture timestamps in plugin metadata also remain unchanged."""
+        source PTS (_pts_for); capture timestamps in plugin metadata also remain unchanged.
+
+        Every publish is placed on the pipeline's running time. unixfd carries a PTS between processes
+        as clock time, and a consumer drops what is older than its own start (GStreamer >= 1.28.10;
+        earlier ones delivered it with PTS 0). A timeline that began at 0 with the first frame lagged
+        by the time the source took to open, or by an outage _pts_for had absorbed, and a consumer that
+        joined got nothing for that long. Live capture keeps the source's spacing, never ahead of the
+        clock (a consumer that syncs to it would wait) and at most _MAX_TRANSPORT_LAG_NS behind."""
         now = time.monotonic()
         with self._tpts_lock:
+            running = self._running_time()
             if getattr(self.source, "finite", False):
                 # A replay's capture clock is historical and can run at 0.5x/2x or jump over a
                 # gap already filled by held frames. Feeding it to RTP double-counts those gaps
                 # and makes the browser accumulate playout delay. Preview PTS follows elapsed
                 # wall time; the capture stamp and recording PTS remain untouched.
                 tpts = (self._tpts_last + max(int((now - self._tpts_last_mono) * 1e9), 1)
-                        if self._tpts_last is not None else 0)
+                        if self._tpts_last is not None else running or 0)
             elif held and self._tpts_last is not None:
                 tpts = self._tpts_last + max(int((now - self._tpts_last_mono) * 1e9), 1)
             else:
                 tpts = pts + self._tpts_shift_ns
                 if self._tpts_last is not None and tpts <= self._tpts_last:
                     tpts = self._tpts_last + self._frame_interval_ns   # a source step back: keep advancing
+                if running is not None and (self._tpts_last is None or not
+                                            0 <= running - tpts <= _MAX_TRANSPORT_LAG_NS):
+                    tpts = max(running, (self._tpts_last or 0) + 1)
             self._tpts_shift_ns = tpts - pts
             self._tpts_last = tpts
             self._tpts_last_mono = now
