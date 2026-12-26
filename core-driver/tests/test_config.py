@@ -2,6 +2,7 @@
 
 Run: python3 core-driver/tests/test_config.py
 """
+import logging
 import os
 import sys
 
@@ -109,9 +110,91 @@ def test_gige_block_parsed_with_roi():
     assert (c.gige.roi.x, c.gige.roi.width, c.gige.roi.height) == (4, 64, 32)
 
 
+def _parse_logged(raw):
+    """(config, what the parser logged). Not caplog: this file also runs without pytest."""
+    said, handler = [], logging.Handler()
+    handler.emit = lambda record: said.append(record.getMessage())
+    logger = logging.getLogger("cam_driver.config")
+    logger.addHandler(handler)
+    try:
+        return parse_config(raw), "\n".join(said)
+    finally:
+        logger.removeHandler(handler)
+
+
 def test_unknown_keys_ignored():
-    c = parse_config({"gige": {"pixel_format": "Mono12", "totally_unknown": 5}})
+    c, said = _parse_logged({"name": "cam_a", "service": "camera-service", "newer_section": {"a": 1},
+                             "gige": {"pixel_format": "Mono12", "totally_unknown": 5}})
     assert c.gige.pixel_format == "Mono12"
+    assert "gige.totally_unknown" in said and "newer_section" in said      # ... but not silently
+    assert "config: name " not in said and "config: service " not in said
+
+
+def _refused(raw):
+    try:
+        parse_config(raw)
+    except ValueError as e:
+        return str(e)
+    raise AssertionError(f"accepted: {raw}")
+
+
+def test_a_misspelled_setting_is_an_error_that_names_the_right_one():
+    # Ignored, each of these left the setting at its default: recording on, booting active, ...
+    for raw, wrong, right in (
+            ({"recordng": {"enabled": False}}, "recordng", "recording"),
+            ({"control": {"intial_state": "inactive"}}, "control.intial_state", "initial_state"),
+            ({"recording": {"enabeld": False}}, "recording.enabeld", "enabled"),
+            ({"recording": {"segment-second": 5}}, "recording.segment-second", "segment_seconds"),
+            ({"camera": {"reconnect_timeout": 9}}, "camera.reconnect_timeout", "reconnect_timeout_s"),
+            ({"gige": {"roi": {"widht": 64}}}, "gige.roi.widht", "width"),
+            ({"transport": {"plugin_endpiont": {}}}, "transport.plugin_endpiont", "plugin_endpoint"),
+            ({"transport": {"plugin_endpoint": {"max_rate_hzz": 5}}}, "plugin_endpoint.max_rate_hzz", "max_rate_hz"),
+            ({"health": {"interval": 5}}, "health.interval", "interval_s"),
+            ({"plugins": [{"name": "ros2-bridge", "isolaton": "container"}]}, "ros2-bridge.isolaton", "isolation")):
+        message = _refused(raw)
+        assert wrong in message and repr(right) in message, message
+    # A knob of a newer version that only resembles one of ours is not a typo.
+    parse_config({"recording": {"x264_crf_max": 30, "bitrate": 5}, "transport": {"max_clients": 3}})
+
+
+def test_booleans_are_booleans():
+    for word, want in (("false", False), ("No", False), ("off", False), (0, False), ("true", True), ("on", True), (1, True)):
+        c = parse_config({"recording": {"enabled": word}, "camera": {"reconnect": word}, "gige": {"fake": word},
+                          "transport": {"raw_endpoint": {"enabled": word}},
+                          "plugins": [{"name": "p", "enabled": word, "restart": word}]})
+        got = (c.recording.enabled, c.camera.reconnect, c.usb.reconnect, c.gige.fake,
+               c.transport.raw_endpoint.enabled, c.plugins[0].enabled, c.plugins[0].restart)
+        assert all(value is want for value in got), (word, got)
+    assert "recording.enabled" in _refused({"recording": {"enabled": "maybe"}})
+    assert "plugins.p.enabled" in _refused({"plugins": [{"name": "p", "enabled": 2}]})
+
+
+def test_null_means_not_set():
+    # rig deletes a key that is null; run without it, the same file must mean the same thing.
+    c = parse_config({"recording": {"enabled": None, "segment_seconds": None, "name_prefix": None}, "control": None,
+                      "camera": {"reconnect": None}, "health": {"interval_s": None}, "replay": {"speed": None},
+                      "transport": {"plugin_endpoint": {"enabled": None, "socket_path": None}},
+                      "plugins": [{"name": "p", "enabled": None, "isolation": None}]})
+    d = parse_config({"plugins": [{"name": "p"}]})
+    assert c == d
+    assert parse_config({"camera": {"frame_rate": None}, "gige": {"pixel_format": None}}).gige.pixel_format is None
+
+
+def test_a_section_that_is_not_a_map_is_named():
+    assert "recording" in _refused({"recording": True})
+    assert "transport.raw_endpoint" in _refused({"transport": {"raw_endpoint": "on"}})
+    assert "secret" not in _refused({"rtsp": "rtsp://user:secret@10.0.0.1/main"})
+
+
+def test_every_shipped_config_loads_without_a_complaint():
+    import glob
+    import yaml
+    files = glob.glob(os.path.join(os.path.dirname(__file__), "..", "config", "**", "*.yaml"), recursive=True)
+    assert len(files) > 5
+    for path in files:
+        with open(path) as f:
+            _config, said = _parse_logged(yaml.safe_load(f))
+        assert not said, f"{path}: {said}"
 
 
 # ---- usb block ---------------------------------------------------------------

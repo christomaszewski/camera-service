@@ -12,6 +12,9 @@
 #   cam_usb.yaml      USB/UVC MJPEG webcam (stream-copy record + decode for consumers)
 #   cam_rtsp.yaml     RTSP gimbal camera at 4K (probe, software-decode rationale, webrtc tuning)
 #   cam_thermal.yaml  16-bit radiometric thermal (FFV1, mono16 ROS, percentile-stretched preview)
+#
+# A misspelled setting stops the service at startup with the name it was probably meant to be; one that
+# resembles nothing known is logged and ignored. `null` is the same as leaving a setting out.
 service: camera-service
 
 # ---- general (shared by every source type) -------------------------------------------------------

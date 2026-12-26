@@ -1,7 +1,8 @@
 """Configuration model loaded from YAML.
 
-Unknown keys in the YAML are ignored (with the dataclass defaults applied) so the
-config file can carry forward-looking knobs without breaking older code.
+A key the schema does not know is logged and ignored, so the file can carry knobs for a newer
+version. One that is a character or two away from a known key is an error: that is a typo, and the
+setting it was meant for would silently keep its default. `null` means "not set": the default.
 
 Schema (symmetric across source types):
   camera:   GENERAL settings + `type` (gige|usb|rtsp|replay|pcap) -> selects the source frontend.
@@ -21,7 +22,7 @@ import os
 import re
 import time
 import typing
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from typing import Optional
 
 log = logging.getLogger(__name__)
@@ -434,6 +435,69 @@ def _numeric_kind(hint):
     return hint if hint in (int, float) else None
 
 
+_TRUE, _FALSE = ("true", "yes", "on", "1"), ("false", "no", "off", "0")
+_FILE_KEYS = ("name", "service")      # top-level keys for cam-up and rig, not for the core
+
+
+def parse_bool(value, where: str) -> bool:
+    """A YAML boolean, or the same words in quotes. bool("false") is True, which switched things on."""
+    word = str(value).strip().lower()
+    if word in _TRUE or word in _FALSE:
+        return word in _TRUE
+    raise ValueError(f"{where}: expected true or false, got {value!r}")
+
+
+def _typo_of(key: str, known) -> Optional[str]:
+    """The known name `key` was probably meant to be: one edit away, or two for a long name (a swap of
+    neighbouring letters counts as one). None when nothing is that close."""
+    def distance(a, b):
+        before, last = [], list(range(len(b) + 1))
+        for i, x in enumerate(a, 1):
+            row = [i]
+            for j, y in enumerate(b, 1):
+                row.append(min(last[j] + 1, row[j - 1] + 1, last[j - 1] + (x != y)))
+                if i > 1 and j > 1 and x == b[j - 2] and a[i - 2] == y:
+                    row[j] = min(row[j], before[j - 2] + 1)
+            before, last = last, row
+        return last[-1]
+    key = key.lower().replace("-", "_")
+    best = min(known, key=lambda name: distance(key, name))
+    return best if distance(key, best) <= (2 if len(best) >= 8 else 1) else None
+
+
+def _check_keys(data, known, where: str) -> None:
+    prefix = where + "." if where else ""
+    for key in data:
+        if key in known:
+            continue
+        meant = _typo_of(str(key), known)
+        if meant is not None:
+            raise ValueError(f"{prefix}{key}: unknown setting; did you mean {meant!r}?")
+        log.warning("config: %s%s is not a setting of this version; ignored", prefix, key)
+
+
+def _section(data, where: str) -> dict:
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        # not the value: `rtsp: rtsp://user:password@...` would put the password in the log
+        raise ValueError(f"{where}: expected a map of settings, got {type(data).__name__}")
+    return data
+
+
+def _known_values(cls, data, where: str) -> dict:
+    """The settings of `data` that `cls` has, type-checked. A null leaves the default in place, except
+    where the field is Optional and None is a value of its own."""
+    hints, known = _hints(cls), {f.name for f in fields(cls)}
+    _check_keys(data, known, where)
+    out = {}
+    for key, value in data.items():
+        if key not in known or (value is None and type(None) not in typing.get_args(hints[key])):
+            continue
+        out[key] = parse_bool(value, f"{where}.{key}") if hints[key] is bool else _coerce(cls, key, value)
+    return out
+
+
 def _coerce(cls, key, value):
     """Coerce `value` to field `key`'s annotated numeric type, with a clear, field-named error.
     Non-numeric fields (and None) pass through untouched. This turns a YAML typo like
@@ -451,33 +515,27 @@ def _coerce(cls, key, value):
         raise ValueError(f"{cls.__name__}.{key}: expected {kind.__name__}, got {value!r}") from None
 
 
-def _build(cls, data):
-    """Instantiate a dataclass from a dict, ignoring unknown keys and coercing numeric fields."""
-    data = data or {}
-    known = {f.name for f in fields(cls)}
-    return cls(**{k: _coerce(cls, k, v) for k, v in data.items() if k in known})
+def _build(cls, data, where: str):
+    """Instantiate a dataclass from the config section called `where`."""
+    return cls(**_known_values(cls, _section(data, where), where))
 
 
-def _merge_endpoint(data, default: TransportEndpoint) -> TransportEndpoint:
+def _merge_endpoint(data, default: TransportEndpoint, where: str) -> TransportEndpoint:
     """Overlay provided keys onto a default endpoint (keeps default enabled/socket_path)."""
-    if not data:
-        return default
-    known = {f.name for f in fields(TransportEndpoint)}
-    merged = {f.name: getattr(default, f.name) for f in fields(TransportEndpoint)}
-    merged.update({k: _coerce(TransportEndpoint, k, v) for k, v in data.items() if k in known})
-    return TransportEndpoint(**merged)
+    return replace(default, **_known_values(TransportEndpoint, _section(data, where), where))
 
 
 def parse_config(raw: dict) -> AppConfig:
     """Build the config from an already-parsed dict (no YAML dependency; unit-testable)."""
-    raw = raw or {}
-    camera = _build(CameraConfig, raw.get("camera"))   # general (type + shared settings)
+    raw = _section(raw, "the config file")
+    _check_keys(raw, {f.name for f in fields(AppConfig)} | set(_FILE_KEYS), "")
+    camera = _build(CameraConfig, raw.get("camera"), "camera")   # general (type + shared settings)
 
-    gige_raw = dict(raw.get("gige", {}) or {})
+    gige_raw = dict(_section(raw.get("gige"), "gige"))
     roi_raw = gige_raw.pop("roi", None)
-    gige = _build(GigeConfig, gige_raw)
-    gige.roi = _build(ROI, roi_raw) if roi_raw else None
-    usb = _build(UsbConfig, raw.get("usb"))
+    gige = _build(GigeConfig, gige_raw, "gige")
+    gige.roi = _build(ROI, roi_raw, "gige.roi") if roi_raw else None
+    usb = _build(UsbConfig, raw.get("usb"), "usb")
     usb.control_protocol = str(usb.control_protocol or "").strip().lower()
     usb.control_device = str(usb.control_device or "").strip()
     if usb.control_protocol and usb.control_protocol not in CONTROL_PROTOCOLS:
@@ -488,7 +546,7 @@ def parse_config(raw: dict) -> AppConfig:
                          f"(e.g. /dev/serial/by-id/usb-FLIR_Boson_<sn>-if00)")
     if usb.control_device and not usb.control_protocol:
         raise ValueError("usb.control_protocol: required with control_device (which protocol does it speak?)")
-    rtsp = _build(RtspConfig, raw.get("rtsp"))
+    rtsp = _build(RtspConfig, raw.get("rtsp"), "rtsp")
     rtsp.timestamps = str(rtsp.timestamps or "auto").strip().lower()
     if rtsp.timestamps not in RTSP_TIMESTAMPS:
         raise ValueError(f"rtsp.timestamps: expected one of {RTSP_TIMESTAMPS}, got {rtsp.timestamps!r}")
@@ -497,13 +555,13 @@ def parse_config(raw: dict) -> AppConfig:
         setattr(rtsp, key, "" if value is None else str(value))
     if camera.type == "rtsp" and not re.match(r"rtsp[a-z]*://[^/]", rtsp.url):
         raise ValueError("rtsp.url: expected rtsp://[user:password@]host[:port]/path")   # may hold a password
-    shm = _build(ShmConfig, raw.get("shm"))
+    shm = _build(ShmConfig, raw.get("shm"), "shm")
     shm.framing = str(shm.framing or "raw").strip().lower()
     if shm.framing not in SHM_FRAMINGS:
         raise ValueError(f"shm.framing: expected one of {SHM_FRAMINGS}, got {shm.framing!r}")
     if not shm.socket_path:
         raise ValueError("shm.socket_path: required for camera.type: shm (the writer's shmsink socket)")
-    replay = _build(ReplayConfig, raw.get("replay"))
+    replay = _build(ReplayConfig, raw.get("replay"), "replay")
     if replay.proxy is not None and not isinstance(replay.proxy, dict):
         raise ValueError("replay.proxy: expected an artifact provenance mapping")
     if replay.sessions is not None:
@@ -514,7 +572,7 @@ def parse_config(raw: dict) -> AppConfig:
             raise ValueError("replay.sessions: expected a nonempty list of unique exact session prefixes")
         if replay.run:
             raise ValueError("replay.run and replay.sessions are mutually exclusive")
-    pcap = _build(PcapConfig, raw.get("pcap"))
+    pcap = _build(PcapConfig, raw.get("pcap"), "pcap")
     # Playback knobs that would otherwise fail late or silently: a negative speed is meaningless
     # (0 = as fast as the pipeline drains), and an unset pcap path surfaced as a bare
     # FileNotFoundError('') deep in the parser instead of naming the knob.
@@ -543,10 +601,12 @@ def parse_config(raw: dict) -> AppConfig:
             sc.frame_rate = camera.frame_rate
 
     defaults = TransportConfig()
-    tr_raw = dict(raw.get("transport", {}) or {})
+    tr_raw = _section(raw.get("transport"), "transport")
+    _check_keys(tr_raw, {f.name for f in fields(TransportConfig)}, "transport")
     transport_cfg = TransportConfig(
-        plugin_endpoint=_merge_endpoint(tr_raw.get("plugin_endpoint"), defaults.plugin_endpoint),
-        raw_endpoint=_merge_endpoint(tr_raw.get("raw_endpoint"), defaults.raw_endpoint),
+        plugin_endpoint=_merge_endpoint(tr_raw.get("plugin_endpoint"), defaults.plugin_endpoint,
+                                        "transport.plugin_endpoint"),
+        raw_endpoint=_merge_endpoint(tr_raw.get("raw_endpoint"), defaults.raw_endpoint, "transport.raw_endpoint"),
     )
 
     plugins = []
@@ -558,20 +618,26 @@ def parse_config(raw: dict) -> AppConfig:
         # tools/sensor_env.py use); bare top-level extras are still collected as a fallback.
         nested = p.get("params") if isinstance(p.get("params"), dict) else {}
         flat = {k: v for k, v in p.items() if k not in reserved}
+        where = f"plugins.{p['name']}"
+        for key in flat:                       # any other name is a parameter for the plugin
+            if _typo_of(str(key), reserved) is not None:
+                raise ValueError(f"{where}.{key}: did you mean {_typo_of(str(key), reserved)!r}? (a plugin "
+                                 f"parameter of that name goes under `params:`)")
+        enabled, restart = (p.get(k) if p.get(k) is not None else True for k in ("enabled", "restart"))
         plugins.append(PluginConfig(
-            name=p["name"], enabled=bool(p.get("enabled", True)),
-            command=p.get("command"), restart=bool(p.get("restart", True)),
-            isolation=str(p.get("isolation", "process")),
+            name=p["name"], enabled=parse_bool(enabled, where + ".enabled"),
+            command=p.get("command"), restart=parse_bool(restart, where + ".restart"),
+            isolation=str(p.get("isolation") or "process"),
             params={**flat, **nested}))
 
-    control = _build(ControlConfig, raw.get("control"))
+    control = _build(ControlConfig, raw.get("control"), "control")
     # _coerce only checks numeric fields; a typo'd state would otherwise boot the wrong way silently.
     control.initial_state = str(control.initial_state or "active").strip().lower()
     if control.initial_state not in LIFECYCLE_STATES:
         raise ValueError(f"ControlConfig.initial_state: expected one of {LIFECYCLE_STATES}, "
                          f"got {control.initial_state!r}")
 
-    pb = _build(PlaybackConfig, raw.get("playback"))
+    pb = _build(PlaybackConfig, raw.get("playback"), "playback")
     pb.initial_state = str(pb.initial_state or "playing").strip().lower()
     if pb.initial_state not in PLAYBACK_STATES:
         raise ValueError(f"playback.initial_state: expected one of {PLAYBACK_STATES}, "
@@ -592,8 +658,8 @@ def parse_config(raw: dict) -> AppConfig:
         shm=shm,
         replay=replay,
         pcap=pcap,
-        recording=_build(RecordingConfig, raw.get("recording")),
-        preview=_build(PreviewConfig, raw.get("preview")),
+        recording=_build(RecordingConfig, raw.get("recording"), "recording"),
+        preview=_build(PreviewConfig, raw.get("preview"), "preview"),
         transport=transport_cfg,
         control=control,
         health=_parse_health(raw.get("health")),
@@ -605,7 +671,7 @@ def parse_config(raw: dict) -> AppConfig:
 def _parse_health(data) -> HealthConfig:
     """HealthConfig with the nested maps validated here, naming the offending key: a typo'd limit
     would otherwise never fire and a typo'd provider would silently never run."""
-    h = _build(HealthConfig, data)
+    h = _build(HealthConfig, data, "health")
     h.providers = {} if h.providers is None else h.providers
     h.limits = {} if h.limits is None else h.limits
     for name in ("interval_s", "stale_after_s", "stall_after_s"):

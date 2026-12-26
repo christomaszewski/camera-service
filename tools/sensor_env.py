@@ -255,6 +255,14 @@ def _load_fallback(text):
     return cfg
 
 
+def _flag(value, default):
+    """A boolean setting as the core reads it (config.parse_bool): null is the default, and a quoted
+    "false" is false."""
+    if value is None:
+        return default
+    return str(value).strip().lower() not in ("false", "no", "off", "0")
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         sys.stderr.write("usage: sensor_env.py <sensor-config.yaml>\n")
@@ -271,8 +279,8 @@ def main() -> int:
     #                                                    source inherits the live block's -- see the helper)
     plugins = [p for p in (cfg.get("plugins") or [])
                if isinstance(p, dict) and p.get("name")
-               and p.get("enabled", True)
-               and str(p.get("isolation", "process")) == "container"]
+               and _flag(p.get("enabled"), True)
+               and str(p.get("isolation") or "process") == "container"]
     by_name = {p["name"]: (p.get("params") or {}) for p in plugins}
 
     env = {
@@ -286,7 +294,7 @@ def main() -> int:
     }
     # A real (non-fake) USB source needs its v4l2 device mapped into the core container -- cam-up reads
     # CAM_DEVICE to apply docker-compose.usb.yml (gige/rtsp need no device, so it's absent for them).
-    if stype == "usb" and not src.get("fake", False):
+    if stype == "usb" and not _flag(src.get("fake"), False):
         env["CAM_DEVICE"] = str(src.get("device", "/dev/video0"))
         # ...and its COMMAND channel when the config names one (usb.control_device, e.g. the FLIR
         # Boson's serial port): cam-up reads CAM_CONTROL_DEVICE to apply docker-compose.control.yml.

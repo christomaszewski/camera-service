@@ -86,6 +86,16 @@ def test_prepared_replay_mounts_readonly_input_outside_and_inside_data_root():
     assert not e.get("CAM_INPUT_SRC")  # Never mask the output mount root.
 
 
+def test_a_quoted_false_switches_a_container_off_and_null_is_the_default():
+    def profiles(**plugin):
+        cfg = {"camera": {"type": "gige"}, "plugins": [{"name": "ros2-bridge", "isolation": "container", **plugin}]}
+        return _env(cfg)["COMPOSE_PROFILES"]
+    assert profiles() == profiles(enabled=None) == profiles(enabled="yes") == "ros2-bridge"
+    assert profiles(enabled=False) == profiles(enabled="false") == profiles(enabled="off") == ""
+    usb = {"camera": {"type": "usb"}, "usb": {"device": "/dev/video7", "fake": "false"}}
+    assert _env(usb)["CAM_DEVICE"] == "/dev/video7"
+
+
 def test_bare_pcap_name_mounts_the_input_folder():
     e = _env(_pcap("thermal.pcapng"))
     assert e["CAM_INPUT_SRC"] == "./input"      # dev default: the dir already in the repo
