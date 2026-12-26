@@ -13,7 +13,7 @@ This must match what the core driver does (it exposes unixfd exactly when GStrea
 import os
 
 from launch import LaunchDescription
-from launch.actions import SetEnvironmentVariable, UnsetEnvironmentVariable
+from launch.actions import SetEnvironmentVariable, Shutdown, UnsetEnvironmentVariable
 from launch_ros.actions import ComposableNodeContainer
 from launch_ros.descriptions import ComposableNode
 
@@ -112,6 +112,10 @@ def generate_launch_description():
     # The env actions must precede the container action: they mutate the launch process env, which the
     # container process inherits at spawn.
     return LaunchDescription(_zenoh_env_actions() + [ComposableNodeContainer(
+        # The bridge ends the process when it cannot read the core. Without this, launch lives on when that
+        # happens while it waits for the node to load, and the container never restarts. In a stop that is
+        # already under way a second shutdown would be an error, and exit 1.
+        on_exit=lambda _event, context: None if context.is_shutdown else Shutdown(reason="the bridge exited"),
         name="cam_bridge_container", namespace=ns,
         package="rclcpp_components", executable="component_container_mt",
         composable_node_descriptions=nodes, output="screen")])

@@ -92,6 +92,7 @@ class CamBridgeBase : public rclcpp::Node {
   bool idle_gate_ = true;       // drop frames at the source while the topic has no subscriber
 
  private:
+  [[noreturn]] void give_up(const std::string& why);   // log it and end the process
   static GstFlowReturn on_new_sample_static(GstAppSink* sink, gpointer self);
   GstFlowReturn on_new_sample(GstAppSink* sink);
   // BUFFER probe on the transport source's src pad: drops a frame nobody is subscribed for (idle_gate_)

@@ -46,3 +46,8 @@ docker run --rm --network host --ipc=host -v cam_sock:/tmp/cam \
 
 `--ipc=host` is **required** — the shm transport's frame data lives in `/dev/shm` (only the control socket
 is in the volume). `--network host` joins the ROS 1 graph (TCPROS needs reachable peers + the master).
+
+**Starting and restarting.** The container waits up to 30 s for the core to serve the socket (a socket file
+left by a killed core does not count), then starts. A bridge that cannot read the core, at the start or
+later, logs why and exits, and that ends the container, with or without the debayer nodelet. Reconnecting is
+the restart policy's job, so run it with one (`restart: unless-stopped` in `compose.yml`).

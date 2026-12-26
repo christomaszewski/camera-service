@@ -1,5 +1,6 @@
 // Exercise the actual component library: both wire formats -> the pixels of a ROS message, for every pixel
-// format, with and without row padding, and for each way a camera maps YUV to RGB.
+// format, with and without row padding, and for each way a camera maps YUV to RGB. And a bridge that finds
+// no core to connect to.
 #include "cam_bridge_base.hpp"
 
 #include <class_loader/class_loader.hpp>
@@ -15,6 +16,9 @@
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using Bytes = std::vector<uint8_t>;
@@ -203,6 +207,52 @@ struct Producer {
   }
 };
 
+std::shared_ptr<rclcpp_components::NodeFactory> factory_of(class_loader::ClassLoader& loader, const std::string& component) {
+  for (const auto& name : loader.getAvailableClasses<rclcpp_components::NodeFactory>()) {
+    if (name.find(component) != std::string::npos) return loader.createInstance<rclcpp_components::NodeFactory>(name);
+  }
+  throw std::runtime_error(component + " factory unavailable");
+}
+
+// A bridge that cannot connect must end its process. An exception is not enough: the component container
+// catches it and lives on without a node. In a child process, and before this one starts any thread.
+void start_failure_checks(const char* library) {
+  for (const char* component : {"CamHeaderBridge", "CamUnixfdBridge"}) {
+    for (bool dead_socket : {false, true}) {
+      const std::string path = "/tmp/cam-bridge-start-" + std::to_string(getpid());
+      if (dead_socket) {
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        path.copy(address.sun_path, sizeof(address.sun_path) - 1);
+        const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        require(fd >= 0 && bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "cannot bind " + path);
+        close(fd);
+      }
+      const pid_t child = fork();
+      if (child == 0) {
+        try {
+          gst_init(nullptr, nullptr);
+          rclcpp::init(0, nullptr);
+          class_loader::ClassLoader loader(library);
+          rclcpp::NodeOptions options;
+          options.parameter_overrides({rclcpp::Parameter("socket_path", path)});
+          auto bridge = factory_of(loader, component)->create_node_instance(options);
+          _exit(70);
+        } catch (const std::exception& error) {
+          std::cerr << error.what() << '\n';
+          _exit(71);
+        }
+      }
+      int status = 0;
+      require(child > 0 && waitpid(child, &status, 0) == child, "no child process");
+      unlink(path.c_str());
+      require(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_FAILURE,
+              std::string(component) + (dead_socket ? " on a dead socket" : " without a socket") +
+              ": ended with status " + std::to_string(status) + " instead of exiting 1");
+    }
+  }
+}
+
 void component_checks(class_loader::ClassLoader& loader, bool unixfd) {
   Producer producer(unixfd);  // outlives the bridge; stopping the writer first intentionally exits it
   const auto until = std::chrono::steady_clock::now() + 3s;
@@ -210,12 +260,7 @@ void component_checks(class_loader::ClassLoader& loader, bool unixfd) {
     std::this_thread::sleep_for(10ms);
   require(access(producer.path.c_str(), F_OK) == 0, "producer socket unavailable");
   const std::string component = unixfd ? "CamUnixfdBridge" : "CamHeaderBridge";
-  std::shared_ptr<rclcpp_components::NodeFactory> factory;
-  for (const auto& name : loader.getAvailableClasses<rclcpp_components::NodeFactory>()) {
-    if (name.find(component) != std::string::npos)
-      factory = loader.createInstance<rclcpp_components::NodeFactory>(name);
-  }
-  require(bool(factory), component + " factory unavailable");
+  auto factory = factory_of(loader, component);
   rclcpp::NodeOptions options;
   options.parameter_overrides({rclcpp::Parameter("socket_path", producer.path),
       rclcpp::Parameter("topic", "/copy_test"), rclcpp::Parameter("frame_id", "copy_test_camera"),
@@ -279,6 +324,7 @@ void component_checks(class_loader::ClassLoader& loader, bool unixfd) {
 int main(int argc, char** argv) {
   try {
     require(argc == 2, "pass the component library path");
+    start_failure_checks(argv[1]);
     gst_init(nullptr, nullptr);
     writer_checks();
     rclcpp::init(0, nullptr);

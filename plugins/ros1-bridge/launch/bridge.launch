@@ -11,7 +11,9 @@
   <arg name="debayer"     default="$(optenv CAM_DEBAYER false)"/>
 
   <group ns="$(arg instance)">
-    <node name="cam_ros1_bridge" pkg="cam_ros1_bridge" type="cam_ros1_bridge" output="screen">
+    <!-- required: the bridge exits when it loses the core, and the container restart reconnects. Without it
+         roslaunch, and so the container, lives on for as long as the debayer nodelet does. -->
+    <node name="cam_ros1_bridge" pkg="cam_ros1_bridge" type="cam_ros1_bridge" output="screen" required="true">
       <param name="socket_path" value="$(arg socket_path)"/>
       <param name="topic"       value="$(arg topic)"/>
       <param name="frame_id"    value="$(arg frame_id)"/>

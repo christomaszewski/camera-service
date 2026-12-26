@@ -139,3 +139,8 @@ docker run --rm --ipc=host -v cam_sock:/tmp/cam \  # --ipc=host only matters for
 control socket is in the volume). The **JP7 unixfd** transport passes file descriptors over the socket, so
 it needs no shared IPC namespace. In the per-sensor-container model the bridge can also run as a sibling
 process in the core's container (shm is then free).
+
+**Starting and restarting.** The container waits up to 30 s for the core to serve the socket (a socket file
+left by a killed core does not count), then starts. A bridge that cannot read the core, at the start or
+later, logs why and exits with an error. Reconnecting is the restart policy's job, so run it with one
+(`restart: unless-stopped` in `compose.yml`).

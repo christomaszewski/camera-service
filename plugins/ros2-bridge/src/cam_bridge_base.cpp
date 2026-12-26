@@ -4,7 +4,6 @@
 
 #include <chrono>
 #include <cstdlib>
-#include <stdexcept>
 
 namespace cam_ros2_bridge {
 
@@ -72,20 +71,37 @@ CamBridgeBase::~CamBridgeBase() {
   if (pipeline_) gst_object_unref(pipeline_);
 }
 
+namespace {
+std::string error_text(GstMessage* msg) {
+  GError* e = nullptr;
+  gchar* dbg = nullptr;
+  gst_message_parse_error(msg, &e, &dbg);
+  const std::string text = std::string(e ? e->message : "?") + " (" + (dbg ? dbg : "") + ")";
+  if (e) g_error_free(e);
+  g_free(dbg);
+  return text;
+}
+}  // namespace
+
+// Used for a failed start too, instead of an exception: the component container catches what a constructor
+// throws, logs it and lives on with no node in it, "Up" and silent for good.
+void CamBridgeBase::give_up(const std::string& why) {
+  RCLCPP_FATAL(get_logger(), "%s -- exiting; the container restart reconnects", why.c_str());
+  ::_exit(EXIT_FAILURE);
+}
+
 void CamBridgeBase::start_pipeline() {
   const std::string desc = pipeline_desc();
   RCLCPP_INFO(get_logger(), "pipeline: %s", desc.c_str());
   GError* err = nullptr;
   pipeline_ = gst_parse_launch(desc.c_str(), &err);
   if (!pipeline_) {
-    const std::string m = err ? err->message : "unknown";
-    if (err) g_error_free(err);
-    throw std::runtime_error("failed to build pipeline: " + m);
+    give_up(std::string("failed to build the pipeline: ") + (err ? err->message : "unknown"));
   }
   // Keep the appsink ref (released in the destructor): stop_pipeline() needs the element and the
   // handler id to sever the callback before this object starts coming apart.
   sink_ = gst_bin_get_by_name(GST_BIN(pipeline_), "sink");
-  if (!sink_) throw std::runtime_error("pipeline has no `appsink name=sink`");
+  if (!sink_) give_up("the pipeline has no `appsink name=sink`");
   sample_handler_ = g_signal_connect(sink_, "new-sample",
                                      G_CALLBACK(&CamBridgeBase::on_new_sample_static), this);
   // Frames nobody will receive are dropped where they ENTER the pipeline -- the idle gate and the
@@ -104,9 +120,10 @@ void CamBridgeBase::start_pipeline() {
   }
   g_value_unset(&item);
   gst_iterator_free(sources);
+  bus_ = gst_element_get_bus(pipeline_);
   if (gst_element_set_state(pipeline_, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
-    throw std::runtime_error("pipeline failed to reach PLAYING (is the core up and serving " +
-                             socket_path_ + "?)");
+    GstMessage* msg = gst_bus_pop_filtered(bus_, GST_MESSAGE_ERROR);
+    give_up("cannot read " + socket_path_ + " (is the core up?): " + (msg ? error_text(msg) : "no reason given"));
   }
   // Watch the bus: shmsrc/unixfdsrc post ERROR when the producer restarts (the core re-binds its
   // socket) and EOS when it stops. Without this the node stays alive but silently delivers nothing
@@ -114,7 +131,6 @@ void CamBridgeBase::start_pipeline() {
   // restart (the entrypoint re-waits for the socket), so exit the process rather than trying to
   // rebuild a wedged GStreamer graph in place. _exit: no clean teardown wanted -- destructors can
   // block on that same wedged graph, and the OS reclaims everything on restart anyway.
-  bus_ = gst_element_get_bus(pipeline_);
   bus_thread_ = std::thread([this] {
     // Finite-timeout poll, NOT an infinite timed_pop: gst_bus_set_flushing() does not wake a
     // blocked popper (it only sets a flag and drains the queue), so an infinite wait would
@@ -125,19 +141,8 @@ void CamBridgeBase::start_pipeline() {
           static_cast<GstMessageType>(GST_MESSAGE_ERROR | GST_MESSAGE_EOS));
       if (!msg) continue;                              // timeout tick -> re-check stopping_
       if (stopping_) { gst_message_unref(msg); return; }
-      if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR) {
-        GError* e = nullptr;
-        gchar* dbg = nullptr;
-        gst_message_parse_error(msg, &e, &dbg);
-        RCLCPP_FATAL(get_logger(), "GStreamer ERROR: %s (%s) -- exiting; the container restart reconnects",
-                     e ? e->message : "?", dbg ? dbg : "");
-        if (e) g_error_free(e);
-        g_free(dbg);
-      } else {
-        RCLCPP_FATAL(get_logger(), "transport EOS (producer stopped) -- exiting; the container restart reconnects");
-      }
-      gst_message_unref(msg);
-      ::_exit(EXIT_FAILURE);
+      give_up(GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR ? "GStreamer ERROR: " + error_text(msg)
+                                                         : "transport EOS (producer stopped)");
     }
   });
   RCLCPP_INFO(get_logger(), "consuming %s -> publishing '%s' (frame_id=%s, debayer=%s, publish_rate=%.3g%s, %s)",

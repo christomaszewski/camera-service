@@ -40,6 +40,10 @@ The core owns these sockets (it clears stale ones at build), a consumer is the c
 instance's `cam_<name>_sock` volume, runs with `ipc: host` (the shm plugin moves pixels through
 `/dev/shm`; the socket only carries control), and reconnects when the core restarts.
 
+A socket file does not mean the core is up: a killed core leaves one behind, and connecting to it is refused.
+On the shm endpoints, do not test for the core by connecting and leaving at once: `shmsink` can take that for
+an error, which ends the core. `plugins/ros2-bridge/wait_for_core.py` shows how to ask without connecting.
+
 ## Input (`camera.type: shm` — the core reads, another process writes)
 
 The roles reverse: the **writer owns the socket**, the core is the client. Three framings, one

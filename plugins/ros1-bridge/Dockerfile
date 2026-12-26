@@ -34,7 +34,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends --no-upgrade \
       ros-${ROS_DISTRO}-image-proc ros-${ROS_DISTRO}-nodelet \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /ws/install /ws/install
-COPY plugins/ros1-bridge/entrypoint.sh /entrypoint.sh
+COPY plugins/ros1-bridge/entrypoint.sh plugins/ros1-bridge/wait_for_core.py /
 RUN chmod +x /entrypoint.sh
 
 ENTRYPOINT ["/entrypoint.sh"]

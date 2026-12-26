@@ -66,7 +66,7 @@ RUN rmw_pkg="ros-${ROS_DISTRO}-$(echo "${ROS_RMW}" | tr '_' '-')" \
     && rm -f /usr/lib/*/gstreamer-1.0/libgstonnx.so /usr/lib/*/libonnxruntime.so* \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /ws/install /ws/install
-COPY plugins/ros2-bridge/entrypoint.sh /entrypoint.sh
+COPY plugins/ros2-bridge/entrypoint.sh plugins/ros2-bridge/wait_for_core.py /
 RUN chmod +x /entrypoint.sh
 
 ENTRYPOINT ["/entrypoint.sh"]
