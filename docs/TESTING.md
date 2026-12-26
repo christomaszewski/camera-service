@@ -68,6 +68,7 @@ CI additionally runs `replay_test.sh`, `usb_test.sh`, `pcap_test.sh`, `lifecycle
 These exercise the actual service process with synthetic USB/RTSP sources and captures,
 including signal shutdown, recording sessions, Zenoh lifecycle calls and network recovery.
 Each script accepts `CAM_DEV_IMAGE` and has a three-minute CI deadline; logs are retained.
+`rtsp_test.sh` fails on GStreamer 1.24+ if no frame ends up with the camera's time (`rtp_ntp`).
 The lifecycle smoke test has loopback-only networking and selects its exact Zenoh service key,
 so discovery cannot choose or control a service in another concurrently running container.
 

@@ -63,12 +63,17 @@ gige:
 #   url: rtsp://192.168.1.10:8554/main.264
 #   protocols: tcp         # "" = udp with tcp fallback; tcp = robust through NAT/firewalls/lossy nets
 #   latency_ms: 200        # rtspsrc jitter buffer
+#   # user: admin          # if the camera has a login; or rtsp://user:password@host/... (percent-encode
+#   # password: ""         #   special characters there). Neither form reaches the log.
+#   # timestamps: auto     # auto = arrival time, then the camera's clock (RTCP) once it has passed a
+#   #                        consistency check, ~10 s in, if it is within 1 s of the host's;
+#   #                        ntp = the camera's clock, unchecked; arrival = never the camera's clock
 #   # probe: true          # codec/geometry probed at open(); the values below are fallbacks only
 #   # codec: h264          # h264 | h265 | mjpeg
 #   # width: 1920
 #   # height: 1080
-#   # decoder: auto        # auto = HW NVDEC when present; software = force avdec (needed for
-#   #                        no-IDR/intra-refresh cameras — see cam_rtsp.yaml)
+#   # decoder: auto        # auto = HW NVDEC when present, software if that yields no picture in 25 s;
+#   #                        software = avdec from the start (no-IDR/intra-refresh cameras)
 
 # ---- lossless recording --------------------------------------------------------------------------
 recording:

@@ -12,8 +12,8 @@ JetPack 6 or 7; also Thor). Capture sources are pluggable behind a `Source` inte
 are implemented: **GigE Vision (GVSP, via Aravis)** with PTP/chunk timestamps (protocol-validated
 against a chunk-emitting GVSP fake; real-camera PTP is the remaining hardware step), **USB/v4l2**
 (raw or MJPEG/H.264 stream-copy, hotplug reconnect — Orin-validated), and **RTSP** (probe-on-open
-self-configuration, stream-copy, RTCP→NTP timestamps — Orin-validated against a real 4K H.265
-camera). It must: extract **per-frame hardware timestamps** (PTP/chunk on GigE, v4l2 SOF on USB,
+self-configuration, stream-copy, RTCP→NTP timestamps once the camera's clock has proved consistent —
+Orin-validated against a real camera, H.265 4K and H.264 1080p). It must: extract **per-frame hardware timestamps** (PTP/chunk on GigE, v4l2 SOF on USB,
 RTCP→NTP on RTSP) so we record true sensor-capture time (not arrival time, which carries network +
 processing latency/jitter); record **losslessly with temporal compression** (stream-copying
 already-encoded delivery verbatim); and **distribute** frames to consumer "plugins" (ROS2, WebRTC, MQTT, …).
@@ -39,6 +39,13 @@ tests — see ROADMAP).
    (`rtspsrc`) — both of which are *dual-output* for encoded delivery: the recorder stream-copies the
    delivered MJPEG/H.264/H.265 verbatim while a parallel decode branch feeds raw frames to consumers.
    `camera.type` (default `gige`) selects the frontend.
+
+   An RTSP frame starts out with its arrival time. `sources/rtpclock.py` compares the camera's frame
+   timestamps with its own RTCP sender reports; when two reports agree (~10 s) and the camera's clock is
+   within 1 s of the host's, the stamps move over to the camera's time gradually, so a recording never
+   steps. A camera that fails (the SIYI ZR30 stamps 1/30 s per frame at 24.85 fps) stays on arrival time.
+   The CSV's `source` column says which each row has: `rtp_ntp`, or `system` for arrival and for the
+   second or so of moving over. `system_ns` is always the arrival time.
 
 ## Pipeline
 

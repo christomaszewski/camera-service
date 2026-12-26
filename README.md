@@ -9,8 +9,9 @@ on JetPack 6 or 7; portable to Jetson Thor). Capture sources are pluggable behin
 - **USB/v4l2** — raw color/mono or encoded (MJPEG/H.264 stream-copied to disk verbatim),
   opt-in v4l2 SOF timestamps, hotplug reconnect; validated on the Orin with a real UVC camera;
 - **RTSP** — self-configures codec/geometry from a live-stream probe, stream-copies the
-  delivered bitstream, RTCP→NTP per-frame timestamps (gst ≥ 1.24), reconnect with re-probe;
-  validated on the Orin against a real 4K H.265 camera.
+  delivered bitstream, RTCP→NTP per-frame timestamps (gst ≥ 1.24; used once the camera's clock has
+  passed a consistency check), login, reconnect with re-probe and resume on a keyframe; validated on
+  the Orin against a real camera (H.265 4K, H.264 1080p).
 
 One **input** source turns any other process on the host into a camera:
 - **shm** — frames from another process's GStreamer `shmsink`: any pipeline's raw video (a
@@ -147,7 +148,7 @@ closest real-camera template under [core-driver/config/sensors/](core-driver/con
 |---|---|---|
 | **any** (config reference) | `camera.example.yaml` | the FULL config surface in one nameless file — every knob present, alternatives commented. This is also what `rig pkg add public/camera-service` seeds a new instance with (declared `examples:` in [rigging.yaml](rigging.yaml)) |
 | GigE Vision (PTP/chunk, mono or Bayer) | `cam_gige.yaml` | host MTU 9000 + `ptp4l`/`phc2sys`; the [PTP experiment](docs/ptp-timestamp-experiment.md) config |
-| RTSP (H.264/H.265, up to 4K) | `cam_rtsp.yaml` | self-probes codec/geometry; stream-copy record |
+| RTSP (H.264/H.265, up to 4K) | `cam_rtsp.yaml` | self-probes codec/geometry; stream-copy record; `rtsp.timestamps` / `rtsp.decoder` for cameras with a wrong frame clock or no keyframes |
 | USB / UVC (MJPEG or raw) | `cam_usb.yaml` | map the v4l2 device in; MJPEG stream-copies to disk |
 | 16-bit radiometric **thermal** (Y16) | `cam_thermal.yaml` | FFV1 16-bit record + `mono16` ROS; `CAM_WEBRTC_NORMALIZE` gives a visible preview |
 | fake / dev (no hardware) | `cam_a.yaml`, `cam_b.yaml` | in-process Aravis fake camera |

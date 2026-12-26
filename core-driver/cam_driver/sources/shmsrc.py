@@ -44,6 +44,8 @@ _OFFSET_NONE = 0xFFFFFFFFFFFFFFFF   # GST_BUFFER_OFFSET_NONE: the writer set no 
 
 
 class ShmSource(GstPipelineSource):
+    _polls_bus = False   # configure() installs a signal watch: ERROR/EOS set _errored
+
     def __init__(self, cfg):   # cfg = config.ShmConfig
         super().__init__()
         self.cfg = cfg
@@ -170,7 +172,7 @@ class ShmSource(GstPipelineSource):
             self._last_source = source
             stamp = FrameStamp(frame_id=int(hdr.frame_id), timestamp_ns=int(hdr.timestamp_ns), source=source,
                                system_ns=now, camera_ns=int(hdr.timestamp_ns), chunk_ns=None)
-            self._last_data_ns = now
+            self._note_data()
         elif self._unixfd:
             what = self._unixfd_mismatch(sample)
             if what is not None:
@@ -189,7 +191,7 @@ class ShmSource(GstPipelineSource):
                 self._last_source = TimestampSource.CAMERA
                 stamp = FrameStamp(frame_id=fid, timestamp_ns=ts, source=TimestampSource.CAMERA,
                                    system_ns=now, camera_ns=ts, chunk_ns=None)
-                self._last_data_ns = now
+                self._note_data()
             else:
                 self._last_source = TimestampSource.SYSTEM
                 stamp = self._new_stamp(buf)   # a plain unixfdsink writer: arrival, minted id

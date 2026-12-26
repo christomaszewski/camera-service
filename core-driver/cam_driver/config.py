@@ -18,6 +18,7 @@ from __future__ import annotations
 import functools
 import logging
 import os
+import re
 import time
 import typing
 from dataclasses import dataclass, field, fields
@@ -110,6 +111,8 @@ class RtspConfig:
     """RTSP source params (camera.type == rtsp). Always encoded -> stream-copy recording + decode for
     consumers, with RTCP->NTP per-frame provenance on gst>=1.24."""
     url: str = "rtsp://127.0.0.1:8554/test"
+    user: str = ""                    # login, if the camera wants one. rtsp://user:password@host/... works
+    password: str = field(default="", repr=False)   # too; either way it stays out of the log
     probe: bool = True                # `rtspsrc ! parsebin` probe at open() for codec+geometry (the source
     #                                   of truth). codec/width/height below are FALLBACKS (probe fail/off).
     codec: str = "h264"               # h264 | h265 | mjpeg (fallback; the probe overrides)
@@ -118,9 +121,13 @@ class RtspConfig:
     height: int = 480                 # fallback (the probe overrides)
     protocols: str = ""               # rtspsrc transport: "" = default (udp w/ tcp fallback),
     #                                   "tcp" forces RTP-over-TCP (firewalls / Docker NAT / lossy nets)
-    decoder: str = "auto"             # consumer decode branch: auto = HW (NVDEC) when present |
-    #                                   software = force avdec, for streams HW decode can't start on
-    #                                   (no-IDR/intra-refresh cameras; see formats.select_decoder)
+    decoder: str = "auto"             # consumer decode branch: auto = HW (NVDEC) when present, changing to
+    #                                   software after 25 s of video without a picture |
+    #                                   software = avdec from the start, for streams HW decode can't start
+    #                                   on (no-IDR/intra-refresh cameras; see formats.select_decoder)
+    timestamps: str = "auto"          # auto = arrival time, then the camera's clock (RTCP) once it has passed
+    #                                   a check (~10 s) and is within 1 s of the host's | ntp = the camera's
+    #                                   clock, unchecked | arrival
 
     # General settings -- set in the `camera:` block; parse_config overlays them here (NOT per-source YAML).
     frame_rate: float = 30.0          # informational; the stream sets the real rate
@@ -129,6 +136,7 @@ class RtspConfig:
 
 
 SHM_FRAMINGS = ("raw", "header", "unixfd")
+RTSP_TIMESTAMPS = ("auto", "ntp", "arrival")
 CONTROL_PROTOCOLS = ("flir-boson",)   # usb.control_protocol
 
 
@@ -481,6 +489,14 @@ def parse_config(raw: dict) -> AppConfig:
     if usb.control_device and not usb.control_protocol:
         raise ValueError("usb.control_protocol: required with control_device (which protocol does it speak?)")
     rtsp = _build(RtspConfig, raw.get("rtsp"))
+    rtsp.timestamps = str(rtsp.timestamps or "auto").strip().lower()
+    if rtsp.timestamps not in RTSP_TIMESTAMPS:
+        raise ValueError(f"rtsp.timestamps: expected one of {RTSP_TIMESTAMPS}, got {rtsp.timestamps!r}")
+    for key in ("url", "user", "password", "protocols", "decoder"):   # `password: 1234` is an int in YAML
+        value = getattr(rtsp, key)
+        setattr(rtsp, key, "" if value is None else str(value))
+    if camera.type == "rtsp" and not re.match(r"rtsp[a-z]*://[^/]", rtsp.url):
+        raise ValueError("rtsp.url: expected rtsp://[user:password@]host[:port]/path")   # may hold a password
     shm = _build(ShmConfig, raw.get("shm"))
     shm.framing = str(shm.framing or "raw").strip().lower()
     if shm.framing not in SHM_FRAMINGS:
