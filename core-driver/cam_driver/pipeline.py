@@ -59,6 +59,7 @@ from . import recorder as rec
 from . import transport
 from . import recording_settings as settings
 from .config import unique_run_prefix
+from .consumers import TransportConsumers
 from .dropstats import DropStats
 from .formats import bytes_per_frame, parse_pixel_format
 from .gst_frame import FramePayload, GstFrame
@@ -164,6 +165,7 @@ class CapturePipeline:
         self._have_unixfd = False          # JP7 (GStreamer 1.24): unixfd transport available
         self._unixfd_path = None
         self._fd_alloc = None              # GstAllocators.FdAllocator -> memfd buffers for unixfd
+        self._consumers: Optional[TransportConsumers] = None   # who reads the plugin endpoint
         self._unixfd_pool = False          # GStreamer 1.28 can pool/copy ordinary GstFrame buffers
         self._GstAllocators = None
         self._tile_mode = "off"            # off | plain | green_diff | rct (recording.bayer_tile)
@@ -386,6 +388,7 @@ class CapturePipeline:
                 f'appsrc name=unixfd_src is-live=true do-timestamp=false format=time '
                 f'max-bytes={_PUB_QUEUE_FRAMES * frame_bytes} caps="{ucaps}" '
                 f'! queue max-size-buffers=8 ! unixfdsink name=unixfd_sink socket-path={self._unixfd_path} sync=false')
+            self._consumers = TransportConsumers(self._unixfd_path, frame_bytes, pins_frames=True)
             log.info("plugin transport endpoint (unixfd) -> %s  caps=%s  max_rate=%s%s", self._unixfd_path,
                      ucaps.split(",", 1)[0] + (f",{self._bayer}" if (self._bayer and self._bits <= 8) else ""),
                      pe.max_rate_hz or "unlimited", self._publish_rate_note())
@@ -399,6 +402,7 @@ class CapturePipeline:
                 f'caps="{transport.CAPS}" ! queue max-size-buffers=8 ! '
                 f"shmsink socket-path={pe.socket_path} shm-size={shm} "
                 f"wait-for-connection=false sync=false")
+            self._consumers = TransportConsumers(pe.socket_path, frame_bytes, pins_frames=False)
             log.info("plugin transport endpoint (shm+header) -> %s (%d-byte shm, max_rate=%s%s)",
                      pe.socket_path, shm, pe.max_rate_hz or "unlimited", self._publish_rate_note())
 
@@ -499,6 +503,16 @@ class CapturePipeline:
             if n % 100 == 1:
                 log.warning("%s queue full (downstream stalled); dropped %d frame(s) so far", what, n)
             return True
+        return False
+
+    def _may_publish(self, src, nbytes: int, what: str) -> bool:
+        """Room in the endpoint's queue, and no consumer so far behind that the frame would only be
+        held for it (consumers.py). A frame refused here is a counted publish drop."""
+        full = self._queue_full(src, nbytes, what, publish=True)
+        if self._consumers is None or self._consumers.admit(blocked=full):
+            return not full
+        if not full:
+            self._note_push_drop(True)
         return False
 
     def _push_checked(self, src, buf, what: str, publish: bool = False) -> bool:
@@ -714,7 +728,7 @@ class CapturePipeline:
             try:
                 if self.unixfd_src is not None:
                     # bound check BEFORE the memfd: no point paying the copy for a frame we then drop
-                    if not self._queue_full(self.unixfd_src, len(frame_bytes), "unixfd transport", publish=True):
+                    if self._may_publish(self.unixfd_src, len(frame_bytes), "unixfd transport"):
                         if isinstance(frame_bytes, GstFrame) and self._unixfd_pool:
                             # Shared decoder/converter allocations pass straight through. If
                             # upstream declined that allocator, 1.28 copies in C into its pool.
@@ -745,8 +759,7 @@ class CapturePipeline:
                         timestamp_ns=stamp.timestamp_ns, frame_id=stamp.frame_id,
                         width=self._width, height=self._height,
                         pixfmt=self._gst_format, ts_source=stamp.source.value).pack()
-                    if self._queue_full(self.transport_src, len(hdr) + len(frame_bytes),
-                                        "shm transport", publish=True):
+                    if not self._may_publish(self.transport_src, len(hdr) + len(frame_bytes), "shm transport"):
                         return
                     if isinstance(frame_bytes, GstFrame):
                         buf = frame_bytes.to_buffer(tpts, stamp.frame_id, prefix=hdr)

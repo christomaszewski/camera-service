@@ -52,3 +52,8 @@ per-sensor config selects which run, and `cam-up` brings up the stack — see th
 Minimum: a container that opens the transport source element, matches the caps, and reads
 buffers (via `appsink` or a pad probe). Keep it best-effort (leaky queues) — the core's
 recording branch must never be stalled by a slow consumer.
+
+Keep reading the transport socket, and exit (or reconnect) when it reports an error or EOS. Frames go to
+every consumer in turn, so one that stays connected without reading holds up the others: the core holds
+frames back once such a consumer is too far behind, and disconnects it when it has read nothing for 5 s
+(`cam_driver/consumers.py`). To the consumer that looks like a restart of the core.
