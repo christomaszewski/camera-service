@@ -46,20 +46,28 @@ class GstPipelineSource(Source):
         self._reconnect_timeout_s = 5.0    # mid-stream stall: max gap between frames before reopen
         self._first_frame_grace_s = 12.0   # longer window for the FIRST frame after start (a healthy 4K
         #                                    stream needs a few s to connect + deliver its first AU)
-        self._last_data_ns = 0       # arrival of the most recent frame (set in _new_stamp); 0 = none yet
+        # Both CLOCK_MONOTONIC: these decide "stalled", and a vehicle's wall clock steps by hours when
+        # GNSS/NTP first arrives -- on a healthy stream that must not read as an hours-long stall.
+        self._last_data_ns = 0       # arrival of the most recent frame (_note_data); 0 = none yet
         self._start_ns = 0           # when the current capture attempt began (start())
         self._started = False
+        self._failed_starts = 0      # attempts in a row that ended before a first frame (see _failed)
         # Decode-wedge detection (encoded sources): compressed AUs arriving pre-tee while the decode
         # branch delivers nothing is a DECODER failure, not a link failure -- e.g. NVDEC waiting for a
         # keyframe a no-IDR/intra-refresh camera (SIYI ZR30) never sends. Without this, the liveness
         # watchdog masks it as an endless reconnect loop. Counters are sampled in reopen().
         self._raw_delivered = 0          # frames the decode branch handed to _on_raw, ever
+        self._last_raw_ns = 0            # ... and when the last one was (CLOCK_MONOTONIC)
         self._reopen_frame_mark = 0      # _frame_id at the last reopen() sample
         self._reopen_raw_mark = 0        # _raw_delivered at the last reopen() sample
         self._decode_dead_cycles = 0     # consecutive reopens with AUs in but 0 decoded out
+        self._failure: Optional[str] = None   # why this pipeline ended, off its bus (_failed)
         self._raw_output_required = True
         self._owned_buffer_frames = False
         self._frame_bytes_required = None
+
+    # A subclass that watches its bus itself (ShmSource) turns the polling in is_disconnected() off.
+    _polls_bus = True
 
     # ---- subclass hook -----------------------------------------------------
     def _pipeline_desc(self) -> str:
@@ -74,6 +82,7 @@ class GstPipelineSource(Source):
     def configure(self) -> None:
         desc = self._pipeline_desc()
         log.info("%s pipeline: %s", type(self).__name__, desc)
+        self._failure = None
         self._pipeline = Gst.parse_launch(desc)
         self._rawsink = self._pipeline.get_by_name("rawsink")
         self._encsink = self._pipeline.get_by_name("encsink")   # None for a raw source
@@ -114,7 +123,7 @@ class GstPipelineSource(Source):
         self._owned_buffer_frames = buffer_frames
         self._on_frame = on_frame
         self._on_encoded = on_encoded
-        self._start_ns = time.time_ns()   # liveness baseline: the first frame must arrive within timeout
+        self._start_ns = time.monotonic_ns()   # liveness baseline: the first frame must arrive within timeout
         self._last_data_ns = 0
         self._started = True
         if self._rawsink is not None:
@@ -159,10 +168,13 @@ class GstPipelineSource(Source):
         (_reconnect_timeout_s) detects a mid-stream stall. Always False unless a subclass opted in."""
         if not self._reconnect or not self._started:
             return False
-        now = time.time_ns()
+        if self._polls_bus and self._failed():
+            return True
+        now = time.monotonic_ns()
         if self._last_data_ns == 0:                                   # no frame yet: startup grace window
             stalled = (now - self._start_ns) > int(self._first_frame_grace_s * 1e9)
             if stalled:
+                self._failed_starts += 1
                 log.warning("liveness: no frame %.1fs after start (grace %.1fs) -> reopening stream",
                             (now - self._start_ns) / 1e9, self._first_frame_grace_s)
             return stalled
@@ -171,6 +183,36 @@ class GstPipelineSource(Source):
             log.warning("liveness: stream stalled %.1fs (timeout %.1fs, %d frame(s) so far) -> reopening",
                         (now - self._last_data_ns) / 1e9, self._reconnect_timeout_s, self._frame_id)
         return stalled
+
+    def _failed(self) -> bool:
+        """Drain this pipeline's bus (watchdog, ~1 Hz). An ERROR or EOS there is the end of the stream,
+        with its reason -- "Unauthorized", "Connection refused", the server's TEARDOWN, an unplugged
+        device. Unread, it surfaced seconds later as an unexplained stall (and the bus queued every
+        message the pipeline ever posted).
+
+        Before the first frame the report is held back, 1 s doubling up to the first-frame grace: a
+        camera that refuses at once would otherwise be dialled again on every watchdog tick, because
+        each rebuild "succeeds" and resets the pipeline's own backoff."""
+        bus = self._pipeline.get_bus() if self._pipeline is not None else None
+        while bus is not None and self._failure is None:
+            msg = bus.pop()
+            if msg is None:
+                break
+            if msg.type == Gst.MessageType.ERROR:
+                err, dbg = msg.parse_error()
+                detail = (dbg or "").strip().splitlines()
+                self._failure = f"{err.message} ({detail[-1][:200]})" if detail else err.message
+            elif msg.type == Gst.MessageType.EOS:
+                self._failure = "end of stream (the other side closed it)"
+        if self._failure is None:
+            return False
+        if self._last_data_ns == 0:
+            hold = min(2.0 ** min(self._failed_starts, 10), self._first_frame_grace_s)
+            if time.monotonic_ns() - self._start_ns < int(hold * 1e9):
+                return False
+            self._failed_starts += 1
+        log.warning("%s: %s -> reopening", type(self).__name__, self._failure)
+        return True
 
     def reopen(self) -> None:
         """Rebuild the mini-pipeline from scratch (NULL -> re-parse -> reattach the stamp probe). For
@@ -229,9 +271,14 @@ class GstPipelineSource(Source):
         return None, TimestampSource.SYSTEM
 
     # ---- stamping / correlation --------------------------------------------
+    def _note_data(self) -> None:
+        """Liveness: a frame arrived (drives is_disconnected)."""
+        self._last_data_ns = time.monotonic_ns()
+        self._failed_starts = 0
+
     def _new_stamp(self, buf) -> FrameStamp:
         now = time.time_ns()                          # host arrival (CLOCK_REALTIME)
-        self._last_data_ns = now                      # liveness: a frame arrived (drives is_disconnected)
+        self._note_data()
         capture_ns, prov = self._extract_capture(buf)
         if capture_ns is not None:
             ts, src, cam = int(capture_ns), prov, int(capture_ns)
@@ -275,6 +322,7 @@ class GstPipelineSource(Source):
         # encoded: correlate with the pre-tee stamp (carries the NTP meta); raw: stamp this buffer
         stamp = self._stamp_for(buf) if self.encoded_caps is not None else self._new_stamp(buf)
         self._raw_delivered += 1
+        self._last_raw_ns = time.monotonic_ns()
         if self._on_frame is not None:
             self._on_frame(stamp, self._frame_payload(buf))
         return Gst.FlowReturn.OK

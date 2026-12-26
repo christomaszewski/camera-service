@@ -1,5 +1,5 @@
 # REAL RTSP camera (not the fake server) -- e.g. the SIYI ZR30 on the LAN. The RtspSource PROBES the
-# live stream at startup (rtspsrc ! parsebin, no decode) for codec + resolution + framerate, so you
+# live stream at startup (rtspsrc ! parsebin, no decode) for codec + resolution, so you
 # DON'T pin them here: the camera can switch codec/res (this one has run H.265 720p and H.264 4K).
 # protocols=tcp forces RTP-over-TCP (needed through Docker Desktop's NAT; also handy on firewalled nets).
 camera:
@@ -9,7 +9,8 @@ rtsp:
   url: rtsp://10.160.1.80:8554/main.264
   protocols: tcp
   latency_ms: 200
-  # codec/width/height/frame_rate are auto-probed (probe: true by default). To override, set them + probe: false.
+  timestamps: arrival           # the ZR30's frame timestamps drift from real time (sensors/cam_rtsp.yaml)
+  # codec/width/height are auto-probed (probe: true by default). To override, set them + probe: false.
 
 recording:
   enabled: true

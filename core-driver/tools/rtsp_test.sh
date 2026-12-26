@@ -22,13 +22,14 @@ docker run --rm -v "$PWD/core-driver:/app" "$IMG" bash -c '
   SRV=$!; sleep 2; head -1 /tmp/rtsp.log
   echo "=== RtspSource: dual-output (stream-copy record + decode for consumers) + RTCP->NTP provenance ==="
   python3 main.py -c config/rtsp-fake.yaml >/tmp/core.log 2>&1 &
-  CORE=$!; sleep 9
+  CORE=$!; sleep 18      # camera time is used once two sender reports (~5 s apart) agree
   kill -INT "$CORE"; wait "$CORE" 2>/dev/null || true; kill "$SRV" 2>/dev/null || true
+  export GST_MINOR=$(gst-inspect-1.0 --version | grep -oE "[0-9]+\.[0-9]+" | head -1 | cut -d. -f2)
   grep -iE "rtsp decode branch|rtsp: RTCP|rtsp: no add-reference|transport endpoint|recorder: stream-copy" /tmp/core.log | head -5
   grep -q "recorder: stream-copy" /tmp/core.log || { echo "FAIL: rtsp source did not stream-copy"; exit 1; }
   echo "-- per-frame timestamp provenance (sidecar CSV; works on either transport) --"
   python3 - <<PY
-import csv, collections, glob, sys
+import csv, collections, glob, os, sys
 paths = glob.glob("/data/recordings/rtspmjpeg-*.csv")
 if not paths:
     sys.exit("FAIL: no sidecar CSV written")
@@ -46,6 +47,8 @@ if ntp:
     if not unix_ok:
         sys.exit("FAIL: rtp_ntp timestamps are not plausible Unix-epoch ns (NTP conversion broken)")
     print("   => NTP wall-clock provenance WORKING")
+elif int(os.environ["GST_MINOR"]) >= 24:
+    sys.exit("FAIL: gst>=1.24 but no frame ever carried the camera time")
 else:
     print("   => arrival-only (system): expected on gst<1.24 (no add-reference-timestamp-meta)")
 PY

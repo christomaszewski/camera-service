@@ -95,6 +95,9 @@ key/value.
 | `ptp.state` / `ptp.offset_ns` | string / ns | IEEE 1588 port state / offset from master |
 | `fps.delivered` / `fps.expected` | Hz | measured over the last interval / configured |
 | `frame_age_s` | s | time since the last frame |
+| `rtp.packets` / `rtp.packets_lost` / `rtp.packets_late` | count | RTSP: packets received, never received, and too late for the jitter buffer, across reconnects. A rise in `rtp.packets_lost` holds `stream` at WARN like a frame loss: RTSP frame ids are counted by the host, so a damaged picture shows nowhere else |
+| `decode.no_picture_s` | s | RTSP: how long video has been arriving without a decoded picture. Over `stall_after_s`, `stream` is at WARN: the recording may be fine, but consumers get no frames |
+| `timestamp.clock_offset_s` | s | RTSP: the camera's clock minus the host's, once the camera's has passed its check. Over 1 s, `timestamps: auto` stays on arrival time |
 | `disk.free_gb` / `disk.free_pct` | GB / % | free space where recordings land |
 
 ## Consumer recipe
@@ -138,8 +141,8 @@ ever stops capture, changes the lifecycle state, or refuses a recording.
 
 | component | always? | from | levels |
 |---|---|---|---|
-| `stream` | yes | the pipeline's counters (every source type) | ERROR: reconnecting, or no frame for `stall_after_s` (or 3 frame intervals, whichever is longer; a never-started source says "no frames yet"). WARN: frames lost (`source_gaps`/`enqueue_failures` moved) within the last 10 s. OK otherwise, incl. a paused/finished playback. |
-| `recording` | yes | the lifecycle descriptor + the output filesystem | ERROR: the open session reports an error. WARN: `last_error` is set (a session ended on an error, a refused transition). OK: `disabled` / `inactive` / `recording`. |
+| `stream` | yes | the pipeline's counters (every source type) | ERROR: reconnecting, or no frame for `stall_after_s` (or 3 frame intervals, whichever is longer; a never-started source says "no frames yet"). WARN: frames lost (`source_gaps`/`enqueue_failures` moved), or RTP packets on an RTSP source (`rtp.packets_lost`), within the last 10 s. OK otherwise, incl. a paused/finished playback. |
+| `recording` | yes | the lifecycle descriptor + the output filesystem | ERROR: the open session reports an error, or has waited more than 30 s for a keyframe ("NOT RECORDING": a stream-copied H.264/H.265 file can only start on one). WARN: that wait is over 5 s, or `last_error` is set (a session ended on an error, a refused transition). OK: `disabled` / `inactive` / `recording`. |
 | `camera` | when a device provider applies | the camera itself | the provider's own verdicts (below) + limits |
 
 Then the **limits** apply to every component's values (`health.limits`). The only built-in limit is

@@ -65,8 +65,10 @@ shm both work.
   1.32× raw) via `tools/nvenc_lossless_test.sh`; see [jetpack7-bringup.md](jetpack7-bringup.md). (8-bit only.)
   That geometry missed the >576-row range squeeze; with the full-range pin, 24/24 frames are bit-exact at
   2448×2048 on an R39 Orin. JP6 still needs its own run.
-- **RTSP source** against a real 4K H.265 camera (`core-driver/tools/orin_rtsp_validate.sh`,
-  `orin_rtsp_transport_ab.sh`; example configs `config/rtsp-real*.yaml`, `config/sensors/cam_rtsp.yaml`).
+- **RTSP source** against a real camera, H.265 4K (`core-driver/tools/orin_rtsp_validate.sh`,
+  `orin_rtsp_transport_ab.sh`) and H.264 1080p25 with NVDEC and software decoding, including stalls and
+  dropped connections (example configs `config/rtsp-real*.yaml`, `config/sensors/cam_rtsp.yaml`).
+  Not yet against a real camera whose frame clock is honest, nor one that needs a login.
 - **USB source** with a real UVC camera, including hotplug/hot-swap reconnect
   (`core-driver/tools/orin_usb_hotplug_test.sh`; `config/usb-real*.yaml`, `config/sensors/cam_usb.yaml`).
 - **WebRTC egress with HW NVENC** (webrtcsink selects `nvv4l2h264enc`; headless consumer decode).

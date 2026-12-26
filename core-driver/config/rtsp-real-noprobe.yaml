@@ -8,6 +8,7 @@ rtsp:
   url: rtsp://10.160.1.80:8554/main.264
   protocols: tcp
   latency_ms: 200
+  timestamps: arrival           # the ZR30's frame timestamps drift from real time (sensors/cam_rtsp.yaml)
   probe: false                  # <-- pin codec/geometry; no separate probe connection
   codec: h265
   width: 3840
