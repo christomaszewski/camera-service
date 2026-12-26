@@ -243,6 +243,20 @@ def test_video_that_does_not_decode_is_a_warning():
     assert r.level == WARN and "none has decoded for 12s" in r.message
 
 
+def test_b_frames_are_a_warning_but_never_hide_a_loss():
+    p, clock, link = _Pipe(), Clock(), {"rtp.packets_lost": 0, "video.b_frames": False}
+    prov = PipelineProvider(p.descriptor, frame_rate=lambda: 25.0, reconnecting=lambda: False,
+                            link_stats=lambda: dict(link), clock=clock)
+    assert _stream(prov).level == OK
+    link["video.b_frames"] = True
+    p.frames, clock.t = 25, clock.t + 1
+    r = _stream(prov)
+    assert r.level == WARN and "B-frames" in r.message
+    link["rtp.packets_lost"] = 2
+    p.frames, clock.t = 50, clock.t + 1
+    assert "2 RTP packet(s) lost" in _stream(prov).message
+
+
 def test_a_paused_playback_is_idle_not_stalled():
     p, clock = _Pipe(), Clock()
     pb = type("PB", (), {"state": "paused"})()

@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 from urllib.parse import unquote, urlsplit
 
 import gi
@@ -47,6 +48,11 @@ _CAPS_CODEC = {"video/x-h264": "h264", "video/x-h265": "h265",
 # decoder. Longer than the longest keyframe interval met (20 s), because until a keyframe no decoder shows
 # a stream joined in the middle.
 _NO_PICTURE_S = 25.0
+
+# This many frames that belong before one already received, within so many frames, are B-frames. (A jitter
+# buffer that starts over steps back once.)
+_REORDERED = 3
+_REORDERED_WITHIN = 100
 
 
 class ProbeError(RuntimeError):
@@ -185,6 +191,9 @@ class RtspSource(GstPipelineSource):
         self._handover = ClockHandover()                 # ... and so does this its place between the clocks
         self._software_decode = False                    # `decoder: auto` gave up on the hardware one
         self._no_picture_logged = False
+        self._newest_pts = None                          # B-frame detection: see _note_order
+        self._steps_back = deque(maxlen=_REORDERED)      # frame ids
+        self._reordered = self._reordered_logged = False
         # (packet counters of the RTSP sessions before this one, this one's jitterbuffer): ONE attribute,
         # so the health thread never adds a session's counters to themselves.
         self._rtp = ({}, None)
@@ -239,6 +248,8 @@ class RtspSource(GstPipelineSource):
         # keyed on the old PTS). The first frame after reconnect re-anchors from its RTCP->NTP meta.
         self._ntp_anchor = None
         self._clock.restart()
+        self._newest_pts, self._reordered = None, False
+        self._steps_back.clear()
         super().reopen()
 
     def stop(self) -> None:
@@ -365,7 +376,31 @@ class RtspSource(GstPipelineSource):
             out["timestamp.clock_offset_s"] = round(offset / 1e9, 3)
         if self._raw_output_required:
             out["decode.no_picture_s"] = round(self._no_picture_s(), 1)
+        out["video.b_frames"] = self._reordered
         return out
+
+    # ---- frame order ---------------------------------------------------------
+    def _stamp_probe(self, pad, info) -> Gst.PadProbeReturn:
+        self._note_order(info.get_buffer().pts)
+        return super()._stamp_probe(pad, info)
+
+    def _note_order(self, pts) -> None:
+        """Notice a camera that sends B-frames. Those arrive after the frame they are shown before, and the
+        recording's timeline (CapturePipeline._pts_for) takes each for a clock that jumped back: the file
+        plays too long, in jumps. The order is what counts: B slices alone need not change it."""
+        if self._reordered or pts == Gst.CLOCK_TIME_NONE:
+            return
+        if self._newest_pts is None or pts >= self._newest_pts:
+            self._newest_pts = pts
+            return
+        self._steps_back.append(self._frame_id)
+        if len(self._steps_back) == _REORDERED and self._frame_id - self._steps_back[0] < _REORDERED_WITHIN:
+            self._reordered = True
+            if not self._reordered_logged:
+                self._reordered_logged = True
+                log.warning("rtsp: this camera sends B-frames (frames out of display order). Recordings of it get "
+                            "WRONG TIMES: they play too long and in jumps, re-encoded or not. Turn B-frames off in "
+                            "the camera's encoder settings.")
 
     # ---- capture time --------------------------------------------------------
     def _extract_capture(self, buf):

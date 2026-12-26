@@ -343,6 +343,9 @@ class PipelineProvider:
         if no_picture > self._stall_after_s:
             return Report("stream", WARN, f"video is arriving but none has decoded for {no_picture:.0f}s (waiting "
                                           f"for a keyframe?); consumers get no frames", values=values)
+        if values.get("video.b_frames"):
+            return Report("stream", WARN, "the camera sends B-frames: recordings get wrong times (turn B-frames off "
+                                          "in the camera)", values=values)
         return Report("stream", OK, rate, values=values)
 
     # ---- recording ---------------------------------------------------------
