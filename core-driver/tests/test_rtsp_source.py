@@ -517,13 +517,13 @@ def test_a_server_that_goes_away_is_noticed_from_its_message_and_comes_back(serv
 
 
 @needs_server
-@pytest.mark.skipif(Gst.version()[:2] < (1, 24), reason="no reference timestamp meta")
 def test_a_wrong_frame_clock_is_caught_on_a_real_rtp_session(serve):
-    """The server's sender reports are its own; only its frame times run slow (20 fps stamped as 40)."""
+    """The server's sender reports are its own; only its frame times run slow (20 fps stamped as 40).
+    GStreamer < 1.24 cannot read the camera's time at all: arrival time from the first frame on."""
     port, _ = serve(320, 240, 20, "--nominal-fps", 40)
     with _Run(f"rtsp://127.0.0.1:{port}/test") as r:
         r.wait(lambda: r.s.active_timestamp_source == "system", timeout=25)
         n = len(r.enc)
         r.wait(lambda: len(r.enc) >= n + 10)
-        late = [st for st, _b, _c in r.enc[n + 1:]]
+        late = [st for st, _b, _c in r.enc[n + 1 if Gst.version()[:2] >= (1, 24) else 0:]]
         assert all(st.source is TimestampSource.SYSTEM and st.timestamp_ns == st.system_ns for st in late)
