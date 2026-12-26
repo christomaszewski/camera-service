@@ -20,6 +20,22 @@ A `unixfd` buffer's PTS is the time it was published, on the clock both processe
 drops what is stamped before its own start (`unixfdsrc` from GStreamer 1.28.10 on). It is for playout;
 the capture time is in `.offset_end`.
 
+**Rows** are laid out as GStreamer lays out a `video/x-raw` frame of that format and size, on all three
+endpoints: each row padded to a multiple of 4 bytes (chroma rows of a planar format by their own width).
+Most widths need no padding. Where one does (8-bit at 1626, I420 at 854, 16-bit at 641) a consumer must
+use the padded stride. Versions up to v1.14.2 sent the frames of GigE, pcap and header-framed shm cameras
+without padding, so a GStreamer consumer saw a sheared picture at those widths. The bridges of this
+repository tell the two apart by the size of the frame; those of v1.14.2 and older take every frame to be
+unpadded. **At such a width, update the core and its bridges together.**
+
+**Colorimetry** says how a YUV frame becomes RGB: limited or full range, BT.601 or BT.709. The core passes
+on what the decoder read in the stream: in the caps on `unixfd`, in the header's `colorimetry` field on
+`/tmp/cam/frames` (range in bits 0-1, matrix in 2-4, transfer in 5-9, primaries in 10-13, in GStreamer's
+numbers; this field was `reserved`, always 0, so older readers are not affected). It is left out, or 0,
+when the source does not say, which is always so for grey, Bayer and RGB cameras. A consumer then assumes
+what GStreamer does: limited range, BT.601 up to 576 rows, BT.709 above. The raw endpoint carries no
+colorimetry; MJPEG is `1:4:0:0` (full-range BT.601) at every size.
+
 The core owns these sockets (it clears stale ones at build), a consumer is the client: it mounts the
 instance's `cam_<name>_sock` volume, runs with `ipc: host` (the shm plugin moves pixels through
 `/dev/shm`; the socket only carries control), and reconnects when the core restarts.

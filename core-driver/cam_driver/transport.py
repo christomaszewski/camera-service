@@ -10,7 +10,8 @@ binary header prepended to each frame's pixel bytes, under the custom caps
 
 The core prepends this header on the transport tee branch (after the rate-limit
 drop-probe). A consumer (e.g. the C++ ROS2 bridge) reads the header, treats the
-remainder as pixels, and stamps its message from `timestamp_ns`.
+remainder as pixels, and stamps its message from `timestamp_ns`. The rows are laid out as GStreamer
+lays out a `video/x-raw` frame of that size: padded to a multiple of 4 bytes where they are not one.
 
 This header is the CONTRACT between the core and any out-of-process plugin; the C++
 bridge must mirror this exact layout. Rules: little-endian; never reorder v1 fields;
@@ -27,7 +28,8 @@ Layout (little-endian, fixed 36 bytes for v1 -- struct "<4sHHQQHHIBBH"):
     pixfmt       u32  code (_CODE_TO_GST map below) -> GStreamer raw format
     ts_source    u8   0=ptp_chunk 1=camera 2=system 3=sof(usb) 4=rtp_ntp(rtsp)  (provenance)
     flags        u8   reserved bitfield
-    reserved     u16
+    colorimetry  u16  how to turn a YUV frame into RGB (pack_colorimetry); 0 = not stated.
+                      Was `reserved`, always 0: an older reader ignores it.
 """
 from __future__ import annotations
 
@@ -63,6 +65,28 @@ class TransportError(ValueError):
     pass
 
 
+# GStreamer's own numbers for (range, matrix, transfer, primaries), which are part of its stable API.
+_COLORIMETRY_BITS = (2, 3, 5, 4)
+NO_COLORIMETRY = (0, 0, 0, 0)
+
+
+def pack_colorimetry(numbers) -> int:
+    """The header's colorimetry field. A number that does not fit is sent as 0, "unknown"."""
+    out = shift = 0
+    for value, bits in zip(numbers, _COLORIMETRY_BITS):
+        out |= (value if 0 <= value < 1 << bits else 0) << shift
+        shift += bits
+    return out
+
+
+def unpack_colorimetry(field: int) -> tuple:
+    out = []
+    for bits in _COLORIMETRY_BITS:
+        out.append(field & ((1 << bits) - 1))
+        field >>= bits
+    return tuple(out)
+
+
 def gst_format_to_code(fmt: str) -> int:
     try:
         return _GST_TO_CODE[fmt]
@@ -87,13 +111,14 @@ class FrameHeader:
     ts_source: str = "ptp_chunk"
     flags: int = 0
     version: int = VERSION
+    colorimetry: tuple = NO_COLORIMETRY   # video_layout.colorimetry_numbers
 
     def pack(self) -> bytes:
         return struct.pack(
             _FORMAT, MAGIC, self.version, HEADER_SIZE,
             int(self.timestamp_ns) & _U64, int(self.frame_id) & _U64,
             int(self.width), int(self.height), gst_format_to_code(self.pixfmt),
-            TS_SOURCE_CODE.get(self.ts_source, 1), int(self.flags) & 0xFF, 0,
+            TS_SOURCE_CODE.get(self.ts_source, 1), int(self.flags) & 0xFF, pack_colorimetry(self.colorimetry),
         )
 
 
@@ -101,7 +126,7 @@ def unpack_header(data) -> FrameHeader:
     """Parse the leading header from a transport buffer (data may include pixels)."""
     if len(data) < HEADER_SIZE:
         raise TransportError(f"buffer too small for header: {len(data)} < {HEADER_SIZE}")
-    magic, version, header_len, ts, fid, w, h, pixfmt, src, flags, _ = struct.unpack(
+    magic, version, header_len, ts, fid, w, h, pixfmt, src, flags, colorimetry = struct.unpack(
         _FORMAT, bytes(data[:HEADER_SIZE]))
     if magic != MAGIC:
         raise TransportError(f"bad magic {magic!r}")
@@ -111,4 +136,5 @@ def unpack_header(data) -> FrameHeader:
         timestamp_ns=ts, frame_id=fid, width=w, height=h,
         pixfmt=code_to_gst_format(pixfmt),
         ts_source=TS_SOURCE_NAME.get(src, "camera"), flags=flags, version=version,
+        colorimetry=unpack_colorimetry(colorimetry),
     )

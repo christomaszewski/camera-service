@@ -32,16 +32,7 @@ def _frames(size, count=COUNT):
 
 def _pad(layout, data):
     """The same frame the way a GStreamer source delivers it."""
-    if layout._packed is None:
-        return data
-    out = bytearray(layout.size)
-    strides, offsets, size = layout._packed
-    for i, (row, start) in enumerate(zip(strides, offsets)):
-        end = offsets[i + 1] if i + 1 < len(offsets) else size
-        for n, at in enumerate(range(start, end, row)):
-            to = layout._offsets[i] + n * layout._strides[i]
-            out[to:to + row] = data[at:at + row]
-    return bytes(out)
+    return layout.pad(data)
 
 
 def _pipe(root, pixel_format, width, height, recording, sink="appsink name=preview sync=false"):

@@ -16,8 +16,8 @@ TS = 1_756_200_000_123_456_789          # an absolute 2026 wall-clock ns
 
 
 def _hdr(magic=b"CAMF", version=1, header_len=HEADER_SIZE, ts=TS, fid=7,
-         w=2448, h=2048, pixfmt=1, src=0, flags=0, pixels=b"\x00" * 16):
-    return struct.pack(_FORMAT, magic, version, header_len, ts, fid, w, h, pixfmt, src, flags, 0) \
+         w=2448, h=2048, pixfmt=1, src=0, flags=0, colorimetry=0, pixels=b"\x00" * 16):
+    return struct.pack(_FORMAT, magic, version, header_len, ts, fid, w, h, pixfmt, src, flags, colorimetry) \
         + pixels
 
 
@@ -72,6 +72,16 @@ def test_caps_bayer_relabel_only_when_wanted_and_8bit():
     info16 = parse_header(_hdr(pixfmt=2))
     assert caps_for_frame(info16, bayer="rggb", debayer=True, fps=25) == \
         "video/x-raw,format=GRAY16_LE,width=2448,height=2048,framerate=25/1"
+
+
+def test_colorimetry_reaches_the_caps():
+    # range | matrix << 2 | transfer << 5 | primaries << 10, in GStreamer's numbers
+    def caps(field):
+        return caps_for_frame(parse_header(_hdr(pixfmt=4, w=854, h=480, colorimetry=field)))
+    plain = "video/x-raw,format=I420,width=854,height=480"
+    assert caps(0) == plain                                          # an older core
+    assert caps(2 | 3 << 2 | 5 << 5 | 1 << 10) == plain + ",colorimetry=(string)bt709"
+    assert caps(1 | 4 << 2) == plain + ",colorimetry=(string)1:4:0:0"    # MJPEG
 
 
 def test_pts_relative_and_monotonic():

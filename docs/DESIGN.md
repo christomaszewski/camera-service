@@ -248,8 +248,9 @@ Aravis stream ─► [feeder: read frame_id + PTP ChunkTimestamp; set PTS = ts�
   be padded to 4 bytes, cameras do not pad them, and at a width where that matters (8-bit at 1626, 16-bit
   at 641) an element handed such a frame writes a blank one and only warns. The core attaches the real row
   layout to the frames it records and previews (`video_layout.py`), and drops a frame that is too short to
-  be whole, counting it as a recording loss. The live transport still carries the frame as it came, without
-  a layout: a GStreamer consumer cannot use it at those widths. A recorder ERROR ends the *session*,
+  be whole, counting it as a recording loss. A layout cannot leave the process (unixfd and shm carry only
+  bytes and caps), so on the live outputs the rows themselves are padded ([TRANSPORT.md](TRANSPORT.md)).
+  A recorder ERROR ends the *session*,
   not the process — unless the deployment has no control plane and booted active, where nothing could
   ever re-activate it and today's "disk full must not look clean" non-zero exit is kept. Boot state:
   `control.initial_state` (default `active`, so every existing config and smoke is unchanged);

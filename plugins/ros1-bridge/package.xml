@@ -20,6 +20,6 @@
   <exec_depend>image_proc</exec_depend>
   <exec_depend>nodelet</exec_depend>
 
-  <!-- GStreamer (gstreamer-1.0, gstreamer-app-1.0) via pkg-config from libgstreamer1.0-dev,
+  <!-- GStreamer (gstreamer-1.0, gstreamer-app-1.0, gstreamer-video-1.0) via pkg-config from libgstreamer1.0-dev,
        libgstreamer-plugins-base1.0-dev. shmsrc/bayer2rgb come from gstreamer1.0-plugins-bad. -->
 </package>

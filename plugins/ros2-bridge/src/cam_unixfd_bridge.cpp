@@ -15,7 +15,7 @@
 namespace cam_ros2_bridge {
 namespace {
 
-// Map negotiated GStreamer caps -> (sensor_msgs encoding, big-endian, width, height, yuv-convert).
+// Read the negotiated GStreamer caps: geometry, pixel format, colorimetry, and the encoding to publish.
 // Returns false on an unrecognized format.
 //
 // This table MUST cover every raw format the core can put on the unixfd caps -- i.e. everything in
@@ -24,23 +24,21 @@ namespace {
 // JP7 a UYVY/YV12/NV24/RGBA/BGRA/RGBx/BGRx source had EVERY frame dropped here behind a 1 Hz warning
 // -- no ERROR, so the bus watcher never exited and the restart policy never fired -- while the identical
 // config worked on JP6 through the header transport. tests/test_transport.py asserts the two tables
-// stay in step. The core pushes tight (width-stride) buffers, so the converter reads map.data as-is.
-bool caps_to_meta(GstCaps* caps, std::string& enc, bool& big_endian, int& w, int& h, Yuv& yuv) {
-  yuv = Yuv::NONE;
+// stay in step.
+bool caps_to_meta(GstCaps* caps, FrameMeta& out) {
   if (!caps || gst_caps_get_size(caps) == 0) return false;
   GstStructure* s = gst_caps_get_structure(caps, 0);
   const char* name = gst_structure_get_name(s);
   const char* fmt = gst_structure_get_string(s, "format");
   if (!name || !fmt) return false;
-  // Geometry drives publish()'s stride/size arithmetic -- an absent or nonsense field would sail
-  // through its `size < step * height` check as 0 and publish an empty image.
-  if (!gst_structure_get_int(s, "width", &w) || !gst_structure_get_int(s, "height", &h) ||
-      w <= 0 || h <= 0) {
+  if (!gst_structure_get_int(s, "width", &out.width) || !gst_structure_get_int(s, "height", &out.height) ||
+      out.width <= 0 || out.height <= 0) {
     return false;
   }
-  big_endian = false;
+  std::string& enc = out.encoding;
   const std::string n = name, f = fmt;
   if (n == "video/x-bayer") {
+    out.format = GST_VIDEO_FORMAT_GRAY8;       // a mosaic is laid out like 8-bit grey
     if (f == "rggb") enc = "bayer_rggb8";
     else if (f == "grbg") enc = "bayer_grbg8";
     else if (f == "gbrg") enc = "bayer_gbrg8";
@@ -49,22 +47,20 @@ bool caps_to_meta(GstCaps* caps, std::string& enc, bool& big_endian, int& w, int
     return true;
   }
   if (n == "video/x-raw") {
-    if (f == "GRAY8") { enc = "mono8"; return true; }
-    if (f == "GRAY16_LE") { enc = "mono16"; big_endian = false; return true; }
-    if (f == "GRAY16_BE") { enc = "mono16"; big_endian = true; return true; }
-    if (f == "RGB") { enc = "rgb8"; return true; }
-    if (f == "BGR") { enc = "bgr8"; return true; }
-    if (f == "I420") { enc = "rgb8"; yuv = Yuv::I420; return true; }
-    if (f == "NV12") { enc = "rgb8"; yuv = Yuv::NV12; return true; }
-    if (f == "YUY2") { enc = "rgb8"; yuv = Yuv::YUY2; return true; }
-    if (f == "YV12") { enc = "rgb8"; yuv = Yuv::YV12; return true; }   // I420 with V/U swapped
-    if (f == "UYVY") { enc = "rgb8"; yuv = Yuv::UYVY; return true; }   // 4:2:2 packed
-    if (f == "NV24") { enc = "rgb8"; yuv = Yuv::NV24; return true; }   // 4:4:4 interleaved UV
-    // RGBx/BGRx: the 4th byte is undefined padding, published as alpha -- geometry and stride are
-    // what matter, and a consumer that cares about alpha shouldn't be fed an x-format.
-    if (f == "RGBA" || f == "RGBx") { enc = "rgba8"; return true; }
-    if (f == "BGRA" || f == "BGRx") { enc = "bgra8"; return true; }
-    return false;
+    out.format = gst_video_format_from_string(fmt);
+    out.colorimetry = cam_frame::colorimetry_from_caps(gst_structure_get_string(s, "colorimetry"));
+    out.big_endian = f == "GRAY16_BE";
+    if (f == "GRAY8") enc = "mono8";
+    else if (f == "GRAY16_LE" || f == "GRAY16_BE") enc = "mono16";
+    else if (f == "RGB") enc = "rgb8";
+    else if (f == "BGR") enc = "bgr8";
+    // YUV: publish() converts it to RGB
+    else if (f == "I420" || f == "NV12" || f == "YUY2" || f == "YV12" || f == "UYVY" || f == "NV24") enc = "rgb8";
+    // The 4th byte of an x-format is undefined and is published as alpha.
+    else if (f == "RGBA" || f == "RGBx") enc = "rgba8";
+    else if (f == "BGRA" || f == "BGRx") enc = "bgra8";
+    else return false;
+    return true;
   }
   return false;
 }
@@ -97,21 +93,12 @@ class CamUnixfdBridge : public CamBridgeBase {
   }
 
   bool extract(GstSample* sample, GstBuffer* buf, const GstMapInfo& map, FrameMeta& out) override {
-    std::string enc;
-    bool be = false;
-    int w = 0, h = 0;
-    Yuv yuv = Yuv::NONE;
-    if (!caps_to_meta(gst_sample_get_caps(sample), enc, be, w, h, yuv)) {
+    if (!caps_to_meta(gst_sample_get_caps(sample), out)) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "unrecognized caps on unixfd sample");
       return false;
     }
     out.data = map.data;     // unixfd carries the bare plane (no header) -> offset 0
     out.size = map.size;
-    out.yuv = yuv;           // publish() converts directly into the message while this stays mapped
-    out.width = w;
-    out.height = h;
-    out.encoding = enc;
-    out.big_endian = be;
     // Native buffer fields the core set (and that survive the optional bayer2rgb/videoconvert transform):
     // frame_id in OFFSET, absolute capture ns in OFFSET_END. Guard against NONE after a transform.
     const guint64 off = GST_BUFFER_OFFSET(buf);

@@ -70,7 +70,7 @@ from .session import SESSION_CLOSE_S, SESSION_DRAIN_S, PushResult, RecordingSess
 from .sidecar import SidecarHeader
 from .sources.base import SourceConfigChanged
 from .timestamps import FrameStamp
-from .video_layout import FrameLayout
+from .video_layout import FrameLayout, colorimetry_numbers
 
 log = logging.getLogger(__name__)
 
@@ -229,6 +229,8 @@ class CapturePipeline:
         self._splitter = None
         self._rec_frame_bytes = None
         self._layout: Optional[FrameLayout] = None   # how the source's frames lie in memory (build)
+        self._unixfd_caps = ""
+        self._colorimetry: Optional[str] = None      # of the YUV frames on the live outputs (_follow_colorimetry)
         self._short_frames = 0
         self._nv12_probe = rec.probe_nv12_feed      # swapped for a stub by the unit tests (it runs the encoder)
         self._vconv_probe = rec.probe_videoconvert_feed    # likewise: the split's second choice of feed
@@ -325,7 +327,7 @@ class CapturePipeline:
                 f"height={self._height},framerate={framerate}")
         self._image_size = bytes_per_frame(self._gst_format, self._width, self._height)
         self._layout = FrameLayout(self._gst_format, self._width, self._height)
-        frame_bytes = self._image_size
+        frame_bytes = self._layout.size      # the live outputs carry padded rows
         self._fps = fps
         self._raw_caps, self._framerate = caps, framerate
 
@@ -402,6 +404,7 @@ class CapturePipeline:
             else:
                 ucaps = (f"video/x-raw,format={self._gst_format},width={self._width},"
                          f"height={self._height},framerate={transport_framerate}")
+            self._unixfd_caps = ucaps
             chains.append(
                 f'appsrc name=unixfd_src is-live=true do-timestamp=false format=time '
                 f'max-bytes={_PUB_QUEUE_FRAMES * frame_bytes} caps="{ucaps}" '
@@ -661,14 +664,20 @@ class CapturePipeline:
         # the timeline and this call must not move it -- see _pts_for.
         pts = self._pts_for(stamp, own=not self._stream_copy)
 
+        # The live outputs carry GStreamer's row layout and the source's colorimetry: all a consumer has to
+        # go by is the caps, or the header. Most widths need no padding, and then this is the same object.
+        publish = self._should_publish(stamp.timestamp_ns)
+        live = frame_bytes
+        plugins_read = publish and (self.unixfd_src is not None or self.transport_src is not None)
+        if self._layout is not None and (plugins_read or not self._discard_main):
+            live = self._layout.pad(frame_bytes)
+            self._follow_colorimetry()
+
         # camsrc feeds the consumer tee (raw endpoint / preview) -- best-effort now that the recorder
         # rides its own session pipeline, so a stall here is a publish drop, not a recording loss.
         if not self._discard_main and not self._queue_full(
-                self.appsrc, len(frame_bytes), "camsrc", publish=True):
-            buf = _new_buffer(frame_bytes, pts, stamp.frame_id)
-            if self._layout is not None:
-                self._layout.describe(buf, len(frame_bytes))
-            self._push_checked(self.appsrc, buf, "camsrc", publish=True)
+                self.appsrc, len(live), "camsrc", publish=True):
+            self._push_checked(self.appsrc, _new_buffer(live, pts, stamp.frame_id), "camsrc", publish=True)
 
         # The recording feed (raw / re-encode): the open session's private appsrc, CFA-tiled when
         # configured (the tee above keeps the mosaic for transport/preview/raw). Same PTS/frame_id.
@@ -679,11 +688,25 @@ class CapturePipeline:
         # .offset and the absolute PTP
         # capture time in .offset_end (an absolute-ns PTS would stall downstream flow). PTS stays
         # relative. JP6 (no unixfd): the legacy shm+header endpoint.
-        if self._should_publish(stamp.timestamp_ns):
-            self._publish_transport(stamp, frame_bytes, pts)
+        if publish:
+            self._publish_transport(stamp, live, pts)
 
         if not self._stream_copy:
             self._account(stamp)   # raw / re-encode: THIS path is the recording feed
+
+    def _follow_colorimetry(self) -> None:
+        """Label the live outputs with what the source says about its YUV frames, before the first of them
+        goes out and again should it change. Without a label a consumer has to guess from the picture height,
+        and gets the contrast or the hues wrong for a camera that sends anything else (all MJPEG, for one)."""
+        text = getattr(self.source, "colorimetry", None) if self._layout.yuv else None
+        if text == self._colorimetry:
+            return
+        self._colorimetry = text
+        log.info("live outputs: colorimetry %s", text or "not stated")
+        for src, caps in ((self.appsrc, self._raw_caps), (self.unixfd_src, self._unixfd_caps)):
+            if src is not None:
+                src.set_property("caps", Gst.Caps.from_string(
+                    caps + (f",colorimetry=(string){text}" if text else "")))
 
     def _running_time(self) -> Optional[int]:
         """The consumer pipeline's running time now; None before it plays."""
@@ -781,7 +804,8 @@ class CapturePipeline:
                     hdr = transport.FrameHeader(
                         timestamp_ns=stamp.timestamp_ns, frame_id=stamp.frame_id,
                         width=self._width, height=self._height,
-                        pixfmt=self._gst_format, ts_source=stamp.source.value).pack()
+                        pixfmt=self._gst_format, ts_source=stamp.source.value,
+                        colorimetry=colorimetry_numbers(self._colorimetry)).pack()
                     if not self._may_publish(self.transport_src, len(hdr) + len(frame_bytes), "shm transport"):
                         return
                     if isinstance(frame_bytes, GstFrame):

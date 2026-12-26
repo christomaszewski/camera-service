@@ -24,34 +24,25 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/image.hpp>
 
-namespace cam_ros2_bridge {
+#include "frame_image.hpp"
 
-// YUV layouts the bridge converts to rgb8 -- sensor_msgs has no encoding for planar/semi-planar YUV,
-// and the decode branch delivers I420 for every color (encoded/RTSP) source. NONE = a directly-mappable
-// format (mono/rgb/bgr/rgba/bgra), handled without conversion.
-enum class Yuv { NONE, I420, NV12, YUY2, UYVY, YV12, NV24 };
+namespace cam_ros2_bridge {
 
 // One frame, normalized across transports. `data` points into the still-mapped GstBuffer (valid only
 // for the duration of the extract()/publish() call); publish() copies or converts it directly into
-// the ROS message. `encoding` describes the output; `yuv` describes the input when conversion is needed.
+// the ROS message. `encoding` describes the output, `format` and `colorimetry` the pixels at `data`.
 struct FrameMeta {
   const uint8_t* data = nullptr;   // start of the pixel plane (past any header)
   size_t size = 0;                 // bytes available at `data`
   int width = 0;
   int height = 0;
   std::string encoding;            // sensor_msgs encoding: mono8/mono16/bayer_*8/rgb8
-  Yuv yuv = Yuv::NONE;
+  GstVideoFormat format = GST_VIDEO_FORMAT_UNKNOWN;   // a Bayer mosaic is GRAY8 bytes
+  GstVideoColorimetry colorimetry{};                  // YUV only; zeros = not stated by the core
   bool big_endian = false;
   int64_t stamp_ns = 0;            // absolute capture time (PTP epoch when locked)
   uint64_t frame_id = 0;
 };
-
-// sensor_msgs encoding -> bytes per pixel (for the row stride). Bayer is a single 8-bit plane.
-int bytes_per_pixel(const std::string& encoding);
-
-// Convert a YUV plane (full-range BT.601, as decoded MJPEG/JPEG produces) into a packed rgb8 buffer in
-// `out` (resized to w*h*3). Returns false if `src_size` is too small for w*h in `fmt`.
-bool yuv_to_rgb8(Yuv fmt, const uint8_t* src, size_t src_size, int w, int h, std::vector<uint8_t>& out);
 
 // Env var value or a default (treats an empty value as unset).
 const char* env_or(const char* key, const char* def);
@@ -121,6 +112,7 @@ class CamBridgeBase : public rclcpp::Node {
   std::thread bus_thread_;
   std::atomic<bool> stopping_{false};  // set by the destructor so the bus watcher exits quietly
   image_transport::Publisher pub_;
+  cam_frame::ImageWriter writer_;      // used on the appsink's streaming thread only
 };
 
 }  // namespace cam_ros2_bridge

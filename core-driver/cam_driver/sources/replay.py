@@ -584,6 +584,7 @@ class ReplaySource(GstPipelineSource):
         sample = sink.emit("pull-sample")
         if sample is None:
             return Gst.FlowReturn.OK
+        self._note_caps(sample)
         buf = sample.get_buffer()
         # Use the same stamp/pacing point as GstPipelineSource._on_raw. The wrapped callback
         # still enforces the playback window; skipped frames never become Python image bytes.

@@ -98,6 +98,19 @@ def _replay(run_dir, aus, want, *, slow_s=0.0, coordination=None, **playback):
     assert not wrong, f"pictures that are not the frame they are stamped as: {wrong[:5]}"
 
 
+@pytest.mark.parametrize("buffer_frames", [False, True])
+def test_replay_reports_the_colorimetry_of_the_recorded_stream(tmp_path, buffer_frames):
+    _record(tmp_path, 25, codec="mjpeg")
+    src, seen = _source(tmp_path), []
+    try:
+        src.start(lambda _stamp, _data: seen.append(src.colorimetry), lambda *_a, **_kw: None,
+                  buffer_frames=buffer_frames)
+        _spin(lambda: src.finished)
+    finally:
+        src.stop()
+    assert seen and set(seen) == {"1:4:0:0"}
+
+
 @pytest.fixture
 def threads(monkeypatch):
     """As many frame threads as a big host has. The decoder shows nothing before it has an AU for each, and

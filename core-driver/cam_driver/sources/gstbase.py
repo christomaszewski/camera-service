@@ -22,6 +22,7 @@ from gi.repository import Gst
 
 from ..timestamps import FrameStamp, TimestampSource
 from ..gst_frame import GstFrame
+from ..video_layout import caps_colorimetry
 from .base import OnEncoded, OnFrame, Source
 
 log = logging.getLogger(__name__)
@@ -63,6 +64,8 @@ class GstPipelineSource(Source):
         self._decode_dead_cycles = 0     # consecutive reopens with AUs in but 0 decoded out
         self._failure: Optional[str] = None   # why this pipeline ended, off its bus (_failed)
         self._raw_output_required = True
+        self._raw_caps = None                 # the caps of the last raw frame, and what they say about colour
+        self._colorimetry: Optional[str] = None
         self._owned_buffer_frames = False
         self._frame_bytes_required = None
 
@@ -314,10 +317,21 @@ class GstPipelineSource(Source):
             return next(reversed(self._stamps.values()))   # most-recent pre-tee stamp; no counter bump
         return self._new_stamp(buf)                          # nothing stamped yet (very first frame)
 
+    def _note_caps(self, sample) -> None:
+        """Keep the colorimetry the decoder (or the driver) put on its frames: it read it in the bitstream."""
+        caps = sample.get_caps()
+        if caps is not None and (self._raw_caps is None or not caps.is_equal(self._raw_caps)):
+            self._raw_caps, self._colorimetry = caps, caps_colorimetry(caps)
+
+    @property
+    def colorimetry(self) -> Optional[str]:
+        return self._colorimetry
+
     def _on_raw(self, sink) -> Gst.FlowReturn:
         sample = sink.emit("pull-sample")
         if sample is None:
             return Gst.FlowReturn.OK
+        self._note_caps(sample)
         buf = sample.get_buffer()
         # encoded: correlate with the pre-tee stamp (carries the NTP meta); raw: stamp this buffer
         stamp = self._stamp_for(buf) if self.encoded_caps is not None else self._new_stamp(buf)

@@ -8,76 +8,6 @@
 
 namespace cam_ros2_bridge {
 
-int bytes_per_pixel(const std::string& enc) {
-  if (enc == "rgb8" || enc == "bgr8") return 3;
-  if (enc == "rgba8" || enc == "bgra8") return 4;
-  // 16-bit single-plane formats: mono16 and the (unused-today) bayer_*16 variants.
-  if (enc == "mono16" || (enc.rfind("bayer_", 0) == 0 && enc.size() >= 2 &&
-                          enc.compare(enc.size() - 2, 2, "16") == 0)) {
-    return 2;
-  }
-  // mono8 and all bayer_*8 are a single 8-bit plane.
-  return 1;
-}
-
-namespace {
-inline uint8_t clamp8(int v) { return v < 0 ? 0 : (v > 255 ? 255 : static_cast<uint8_t>(v)); }
-// full-range BT.601 YUV -> RGB, fixed-point (/256): R=Y+1.402(V-128), G=Y-0.344(U-128)-0.714(V-128),
-// B=Y+1.772(U-128). MJPEG/JPEG decode is full-range; H.264/H.265 (limited-range BT.709) is slightly off.
-inline void yuv2rgb(int y, int u, int v, uint8_t* dst) {
-  const int d = u - 128, e = v - 128;
-  dst[0] = clamp8(y + ((359 * e) >> 8));
-  dst[1] = clamp8(y - ((88 * d + 183 * e) >> 8));
-  dst[2] = clamp8(y + ((454 * d) >> 8));
-}
-}  // namespace
-
-bool yuv_to_rgb8(Yuv fmt, const uint8_t* src, size_t src_size, int w, int h, std::vector<uint8_t>& out) {
-  if (w <= 0 || h <= 0 || fmt == Yuv::NONE) return false;
-  const size_t wh = static_cast<size_t>(w) * h, cw = w / 2, ch = h / 2;
-  const bool packed422 = (fmt == Yuv::YUY2 || fmt == Yuv::UYVY);
-  const size_t need = packed422 ? wh * 2
-                    : (fmt == Yuv::NV12 ? wh + wh / 2
-                    : (fmt == Yuv::NV24 ? wh * 3 : wh + 2 * cw * ch));
-  if (src_size < need) return false;
-  out.resize(wh * 3);
-  uint8_t* dst = out.data();
-  if (packed422) {   // per 2 px: YUY2 [Y0 U Y1 V], UYVY [U Y0 V Y1]; row stride w*2
-    const int yo = (fmt == Yuv::UYVY) ? 1 : 0;   // Y offset within a 2-byte pixel
-    const int co = (fmt == Yuv::UYVY) ? 0 : 1;   // U offset within a 4-byte pair (V at +2)
-    for (int y = 0; y < h; ++y) {
-      const uint8_t* row = src + static_cast<size_t>(y) * w * 2;
-      for (int x = 0; x < w; ++x) {
-        const int pair = (x >> 1) * 4;
-        yuv2rgb(row[x * 2 + yo], row[pair + co], row[pair + co + 2],
-                dst + 3 * (static_cast<size_t>(y) * w + x));
-      }
-    }
-    return true;
-  }
-  const uint8_t* yp = src;                      // Y plane
-  const uint8_t* cp = src + wh;                 // I420/YV12: chroma planes | NV12/NV24: interleaved UV
-  for (int y = 0; y < h; ++y) {
-    for (int x = 0; x < w; ++x) {
-      int u, v;
-      if (fmt == Yuv::NV12) {
-        const size_t i = static_cast<size_t>(y / 2) * w + (x / 2) * 2;   // UV row stride = w
-        u = cp[i]; v = cp[i + 1];
-      } else if (fmt == Yuv::NV24) {            // 4:4:4 interleaved UV, full resolution
-        const size_t i = 2 * (static_cast<size_t>(y) * w + x);
-        u = cp[i]; v = cp[i + 1];
-      } else {                                  // planar 4:2:0 -- I420: U then V | YV12: V then U
-        const size_t i = static_cast<size_t>(y / 2) * cw + (x / 2);
-        const int first = cp[i], second = cp[cw * ch + i];
-        u = (fmt == Yuv::YV12) ? second : first;
-        v = (fmt == Yuv::YV12) ? first : second;
-      }
-      yuv2rgb(yp[static_cast<size_t>(y) * w + x], u, v, dst + 3 * (static_cast<size_t>(y) * w + x));
-    }
-  }
-  return true;
-}
-
 const char* env_or(const char* key, const char* def) {
   const char* v = std::getenv(key);
   return (v && *v) ? v : def;
@@ -259,20 +189,16 @@ bool CamBridgeBase::throttle_drop() {
 }
 
 void CamBridgeBase::publish(const FrameMeta& m) {
-  const int bpp = bytes_per_pixel(m.encoding);
-  const size_t step = static_cast<size_t>(m.width) * bpp;
-  const size_t need = step * m.height;
-  if (!m.data || (m.yuv == Yuv::NONE && m.size < need)) {
-    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
-                         "short frame: have %zu, need %zu (%s %dx%d)",
-                         m.size, need, m.encoding.c_str(), m.width, m.height);
+  GstVideoInfo info;
+  if (!m.data || !cam_frame::describe(m.format, m.width, m.height, m.colorimetry, m.size, info)) {
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "not a whole frame: %zu bytes for %s %dx%d",
+                         m.size, gst_video_format_to_string(m.format), m.width, m.height);
     return;
   }
   // Publish a ConstSharedPtr: with intra-process comms enabled (set by the container when this
   // component is loaded), a same-process subscriber -- e.g. image_proc::DebayerNode on JP6 -- receives
   // the shared buffer by pointer, no copy/serialization. The message owns its pixels because the
-  // GstBuffer is recycled: copy direct formats once, or convert YUV straight into that storage.
-  // Converting into a reusable scratch vector first would add an RGB-sized copy on every frame.
+  // GstBuffer is recycled: copied once, or converted straight into that storage.
   auto msg = std::make_shared<sensor_msgs::msg::Image>();
   msg->header.stamp = rclcpp::Time(m.stamp_ns);   // PTP capture time when locked
   msg->header.frame_id = frame_id_;
@@ -280,17 +206,12 @@ void CamBridgeBase::publish(const FrameMeta& m) {
   msg->width = static_cast<uint32_t>(m.width);
   msg->encoding = m.encoding;
   msg->is_bigendian = m.big_endian ? 1 : 0;
-  msg->step = static_cast<uint32_t>(step);
-  if (m.yuv != Yuv::NONE) {
-    if (!yuv_to_rgb8(m.yuv, m.data, m.size, m.width, m.height, msg->data)) {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
-                           "short color frame (%s, %dx%d, %zu bytes)",
-                           m.encoding.c_str(), m.width, m.height, m.size);
-      return;
-    }
-  } else {
-    msg->data.assign(m.data, m.data + need);
+  if (!writer_.write(info, m.data, msg->data)) {
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "GStreamer cannot convert %s to RGB",
+                         gst_video_format_to_string(m.format));
+    return;
   }
+  msg->step = static_cast<uint32_t>(msg->data.size() / m.height);
   pub_.publish(msg);   // raw on <topic>; compressed_image_transport adds <topic>/compressed on demand
 }
 

@@ -23,7 +23,7 @@
   <!-- JP6 color: image_proc::DebayerNode is composed into the container when debayer is enabled -->
   <exec_depend>image_proc</exec_depend>
 
-  <!-- GStreamer (gstreamer-1.0, gstreamer-app-1.0) is resolved via pkg-config from
+  <!-- GStreamer (gstreamer-1.0, gstreamer-app-1.0, gstreamer-video-1.0) is resolved via pkg-config from
        system packages: libgstreamer1.0-dev, libgstreamer-plugins-base1.0-dev.
        The JP7 in-pipeline debayer needs `bayer2rgb` (gstreamer1.0-plugins-bad). -->
 

@@ -98,6 +98,13 @@ platform (both are real, full-resolution debayering — the old interim 2×2 in-
 
 A `mono8`/`mono16` camera is unaffected — `encoding` stays empty and the bridge publishes mono.
 
+## Color (decoded cameras)
+
+A YUV frame (every RTSP and USB MJPEG/H.264/H.265 camera) is published as `rgb8`, converted by GStreamer
+with the range and matrix the core states for it (BT.601 or BT.709, limited or full). A core up to v1.14.2
+states none, and the size decides: BT.601 up to 576 rows, BT.709 above, limited range — right for most
+H.264/H.265 cameras, too contrasty for MJPEG. See [TRANSPORT.md](../../docs/TRANSPORT.md).
+
 ## Zero-copy
 
 - **JP7:** the core→bridge hop is the unixfd transport (memfd + SCM_RIGHTS fd-passing — no shm double-copy;

@@ -1,4 +1,5 @@
-// Exercise the actual component library: both wire formats -> ROS message-owned RGB pixels.
+// Exercise the actual component library: both wire formats -> the pixels of a ROS message, for every pixel
+// format, with and without row padding, and for each way a camera maps YUV to RGB.
 #include "cam_bridge_base.hpp"
 
 #include <class_loader/class_loader.hpp>
@@ -6,14 +7,16 @@
 #include <gst/app/gstappsrc.h>
 #include <gst/allocators/gstfdmemory.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <unistd.h>
 
-using cam_ros2_bridge::Yuv;
 using Bytes = std::vector<uint8_t>;
 using namespace std::chrono_literals;
 
@@ -22,49 +25,106 @@ void require(bool ok, const std::string& why) {
   if (!ok) throw std::runtime_error(why);
 }
 
-const Bytes kY{0, 64, 128, 255, 255, 128, 64, 0};
-// Golden full-range BT.601 fixed-point results, including clipping and negative coefficients.
-const Bytes kRgb{157, 0, 0, 221, 23, 0, 0, 170, 255, 97, 255, 255,
-                 255, 214, 56, 255, 87, 0, 0, 106, 255, 0, 42, 198};
-struct Format { Yuv yuv; const char* caps; uint32_t code; };
-const std::array<Format, 6> kFormats{{
-  {Yuv::I420, "I420", 4}, {Yuv::NV12, "NV12", 5}, {Yuv::YUY2, "YUY2", 6},
-  {Yuv::UYVY, "UYVY", 11}, {Yuv::YV12, "YV12", 10}, {Yuv::NV24, "NV24", 9}}};
+// 6 pixels is the smallest width where rows, chroma rows and RGB rows all need padding (as at 854).
+constexpr int kW = 6, kH = 4;
+using Rgb = std::array<uint8_t, 3>;
+// One colour per 2x2 cell, so that subsampled chroma says exactly what full chroma does.
+const std::array<Rgb, 6> kCells{{{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {200, 200, 40}, {20, 120, 180}, {128, 128, 128}}};
+Rgb pixel(int x, int y) { return kCells[(y / 2) * (kW / 2) + x / 2]; }
 
-Bytes pixels(Yuv fmt) {
-  Bytes out = kY;
-  if (fmt == Yuv::I420) out.insert(out.end(), {16, 240, 240, 16});
-  if (fmt == Yuv::YV12) out.insert(out.end(), {240, 16, 16, 240});
-  if (fmt == Yuv::NV12) out.insert(out.end(), {16, 240, 240, 16});
-  if (fmt == Yuv::NV24) {
-    for (size_t i = 0; i < kY.size(); ++i) {
-      const bool right = i % 4 >= 2;
-      out.insert(out.end(), {uint8_t(right ? 240 : 16), uint8_t(right ? 16 : 240)});
+struct Colors { const char* caps; uint16_t range, matrix, transfer, primaries; double kr, kb; bool full; };
+// GStreamer's numbers; nullptr = not labelled, which at this height means limited-range BT.601.
+const std::array<Colors, 5> kColors{{
+  {nullptr, 0, 0, 0, 0, .299, .114, false},
+  {"bt601", 2, 4, 16, 4, .299, .114, false},
+  {"bt709", 2, 3, 5, 1, .2126, .0722, false},
+  {"1:4:0:0", 1, 4, 0, 0, .299, .114, true},
+  {"1:3:5:1", 1, 3, 5, 1, .2126, .0722, true}}};
+
+Rgb to_yuv(const Rgb& c, const Colors& how) {
+  const double r = c[0], g = c[1], b = c[2], y = how.kr * r + (1 - how.kr - how.kb) * g + how.kb * b;
+  const double u = (b - y) / (2 * (1 - how.kb)), v = (r - y) / (2 * (1 - how.kr));
+  auto byte = [](double value) { return static_cast<uint8_t>(std::lround(std::min(255., std::max(0., value)))); };
+  if (how.full) return {byte(y), byte(128 + u), byte(128 + v)};
+  return {byte(16 + y * 219 / 255), byte(128 + u * 224 / 255), byte(128 + v * 224 / 255)};
+}
+
+struct Format { const char* name; uint32_t code; bool yuv; };
+const std::array<Format, 6> kYuv{{{"I420", 4, true}, {"NV12", 5, true}, {"YUY2", 6, true},
+                                  {"NV24", 9, true}, {"YV12", 10, true}, {"UYVY", 11, true}}};
+
+// The test picture in `format`, its rows padded to 4 bytes or not.
+Bytes picture(const std::string& format, const Colors& how, bool padded) {
+  Bytes out;
+  auto end_row = [&](size_t start) { while (padded && (out.size() - start) % 4) out.push_back(0xEE); };
+  auto at = [&](int x, int y) { return to_yuv(pixel(x, y), how); };
+  if (format == "RGB") {
+    for (int y = 0; y < kH; ++y) {
+      const size_t start = out.size();
+      for (int x = 0; x < kW; ++x) for (uint8_t v : pixel(x, y)) out.push_back(v);
+      end_row(start);
     }
+    return out;
   }
-  if (fmt == Yuv::YUY2 || fmt == Yuv::UYVY) {
-    out.clear();
-    for (size_t i = 0; i < kY.size(); i += 2) {
-      const uint8_t u = i % 4 ? 240 : 16, v = i % 4 ? 16 : 240;
-      if (fmt == Yuv::YUY2) out.insert(out.end(), {kY[i], u, kY[i + 1], v});
-      else out.insert(out.end(), {u, kY[i], v, kY[i + 1]});
+  const bool packed = format == "YUY2" || format == "UYVY";
+  for (int y = 0; y < kH; ++y) {
+    const size_t start = out.size();
+    for (int x = 0; x < kW; ++x) {
+      const Rgb c = at(x, y);
+      const uint8_t chroma = c[1 + x % 2];
+      if (format == "UYVY") out.push_back(chroma);
+      out.push_back(c[0]);
+      if (format == "YUY2") out.push_back(chroma);
+    }
+    end_row(start);
+  }
+  if (packed || format == "GRAY8" || format == "rggb") return out;
+  if (format == "NV12" || format == "NV24") {
+    const int sub = format == "NV12" ? 2 : 1;
+    for (int y = 0; y < kH; y += sub) {
+      const size_t start = out.size();
+      for (int x = 0; x < kW; x += sub) { out.push_back(at(x, y)[1]); out.push_back(at(x, y)[2]); }
+      end_row(start);
+    }
+    return out;
+  }
+  for (int plane : format == "YV12" ? std::array<int, 2>{2, 1} : std::array<int, 2>{1, 2}) {
+    for (int y = 0; y < kH; y += 2) {
+      const size_t start = out.size();
+      for (int x = 0; x < kW; x += 2) out.push_back(at(x, y)[plane]);
+      end_row(start);
     }
   }
   return out;
 }
 
-void converter_checks() {
-  for (const auto& fmt : kFormats) {
-    const auto src = pixels(fmt.yuv);
-    Bytes out(24, 99);
-    const auto* storage = out.data();
-    require(cam_ros2_bridge::yuv_to_rgb8(fmt.yuv, src.data(), src.size(), 4, 2, out), fmt.caps);
-    require(out == kRgb, std::string(fmt.caps) + " changed color bytes");
-    require(out.data() == storage, "converter must write into caller-owned storage");
-    for (size_t n = 0; n < src.size(); ++n) {
-      require(!cam_ros2_bridge::yuv_to_rgb8(fmt.yuv, src.data(), n, 4, 2, out),
-              std::string(fmt.caps) + " accepted a short input");
-      require(out == kRgb, "short input modified the output");
+// Worst difference from the picture the camera saw. GStreamer's 8-bit conversion is good to about 7.
+int color_error(const Bytes& rgb) {
+  int worst = 0;
+  for (int y = 0; y < kH; ++y) for (int x = 0; x < kW; ++x) for (int k = 0; k < 3; ++k)
+    worst = std::max(worst, std::abs(int(rgb[(y * kW + x) * 3 + k]) - int(pixel(x, y)[k])));
+  return worst;
+}
+
+void writer_checks() {
+  for (const auto& format : kYuv) {
+    const auto id = gst_video_format_from_string(format.name);
+    GstVideoInfo info;
+    require(picture(format.name, kColors[0], true).size() ==
+            (gst_video_info_set_format(&info, id, kW, kH), info.size), std::string(format.name) + ": test layout");
+    for (bool padded : {true, false}) {
+      const auto data = picture(format.name, kColors[2], padded);
+      cam_frame::ImageWriter writer;
+      Bytes out(kW * kH * 3, 99);
+      const auto* storage = out.data();
+      require(cam_frame::describe(id, kW, kH, cam_frame::colorimetry_from_caps("bt709"), data.size(), info) &&
+              writer.write(info, data.data(), out), format.name);
+      require(out.data() == storage, "the writer must convert into the message's own storage");
+      require(color_error(out) <= 8, std::string(format.name) + " colours are wrong");
+      for (size_t n = 0; n < data.size(); ++n) {
+        if (n == picture(format.name, kColors[2], false).size()) continue;    // the unpadded frame is whole
+        require(!cam_frame::describe(id, kW, kH, {}, n, info), std::string(format.name) + " accepted a short frame");
+      }
     }
   }
 }
@@ -73,11 +133,12 @@ void append_le(Bytes& out, uint64_t value, size_t n) {
   for (size_t i = 0; i < n; ++i) out.push_back(static_cast<uint8_t>(value >> (8 * i)));
 }
 
-Bytes header(const Bytes& data, uint32_t code, uint64_t stamp) {
+Bytes header(const Bytes& data, uint32_t code, const Colors& how, uint64_t stamp) {
   Bytes out{'C', 'A', 'M', 'F'};
   append_le(out, 1, 2); append_le(out, 36, 2); append_le(out, stamp, 8);
-  append_le(out, 17, 8); append_le(out, 4, 2); append_le(out, 2, 2);
-  append_le(out, code, 4); append_le(out, 2, 1); append_le(out, 0, 1); append_le(out, 0, 2);
+  append_le(out, 17, 8); append_le(out, kW, 2); append_le(out, kH, 2);
+  append_le(out, code, 4); append_le(out, 2, 1); append_le(out, 0, 1);
+  append_le(out, how.range | how.matrix << 2 | how.transfer << 5 | how.primaries << 10, 2);
   out.insert(out.end(), data.begin(), data.end());
   return out;
 }
@@ -109,10 +170,12 @@ struct Producer {
     if (pipeline) gst_object_unref(pipeline);
     unlink(path.c_str());
   }
-  void push(const Bytes& pixels, const char* format, uint32_t code, uint64_t stamp) {
-    const auto data = unixfd ? pixels : header(pixels, code, stamp);
-    const std::string caps_text = unixfd ? std::string("video/x-raw,format=") + format +
-        ",width=4,height=2,framerate=30/1" : "application/x-cam-frame";
+  void push(const Bytes& pixels, const std::string& format, uint32_t code, const Colors& how, uint64_t stamp) {
+    const auto data = unixfd ? pixels : header(pixels, code, how, stamp);
+    const std::string caps_text = !unixfd ? "application/x-cam-frame" :
+        (format == "rggb" ? "video/x-bayer,format=" : "video/x-raw,format=") + format + ",width=" +
+        std::to_string(kW) + ",height=" + std::to_string(kH) + ",framerate=30/1" +
+        (how.caps ? std::string(",colorimetry=(string)") + how.caps : "");
     GstCaps* caps = gst_caps_from_string(caps_text.c_str());
     gst_app_src_set_caps(GST_APP_SRC(source), caps);
     gst_caps_unref(caps);
@@ -166,37 +229,48 @@ void component_checks(class_loader::ClassLoader& loader, bool unixfd) {
   executor.add_node(reader);
   executor.add_node(bridge.get_node_base_interface());
   uint64_t stamp = 1234567890123;
-  auto send = [&](const Bytes& data, const char* format, uint32_t code, bool accepted) {
+  auto stamp_of = [&] { return static_cast<uint64_t>(rclcpp::Time(latest->header.stamp).nanoseconds()); };
+  auto send = [&](const Bytes& data, const Format& format, const Colors& how, bool accepted) {
     ++stamp;
-    const auto deadline = std::chrono::steady_clock::now() + (accepted ? 3s : 300ms);
+    const auto deadline = std::chrono::steady_clock::now() + (accepted ? 3s : 200ms);
     do {
-      producer.push(data, format, code, stamp);
+      producer.push(data, format.name, format.code, how, stamp);
       executor.spin_some();
-      if (latest && static_cast<uint64_t>(rclcpp::Time(latest->header.stamp).nanoseconds()) == stamp) break;
-      std::this_thread::sleep_for(20ms);
+      if (latest && stamp_of() == stamp) break;
+      std::this_thread::sleep_for(5ms);
     } while (std::chrono::steady_clock::now() < deadline);
+    const std::string what = component + " " + format.name + " " + (how.caps ? how.caps : "unlabelled") + ", " +
+                             std::to_string(data.size()) + " bytes: ";
     if (!accepted) {
-      require(!latest || static_cast<uint64_t>(rclcpp::Time(latest->header.stamp).nanoseconds()) != stamp,
-              component + " published a short frame");
+      require(!latest || stamp_of() != stamp, what + "published a short frame");
       return;
     }
-    require(latest && static_cast<uint64_t>(rclcpp::Time(latest->header.stamp).nanoseconds()) == stamp,
-            component + " did not publish " + format);
-    require(latest->width == 4 && latest->height == 2 && latest->step == 12 &&
-            latest->encoding == "rgb8" && latest->is_bigendian == 0 &&
-            latest->header.frame_id == "copy_test_camera", component + " metadata changed");
-    require(latest->data == kRgb, component + " pixel bytes changed for " + format);
+    require(latest && stamp_of() == stamp, what + "not published");
+    const bool grey = std::string(format.name) == "GRAY8", mosaic = std::string(format.name) == "rggb";
+    const uint32_t step = grey || mosaic ? kW : kW * 3;
+    require(latest->width == kW && latest->height == kH && latest->step == step && latest->data.size() == step * kH &&
+            latest->encoding == (grey ? "mono8" : mosaic ? "bayer_rggb8" : "rgb8") && latest->is_bigendian == 0 &&
+            latest->header.frame_id == "copy_test_camera", what + "wrong metadata");
+    if (format.yuv) require(color_error(latest->data) <= 8, what + "colour error " + std::to_string(color_error(latest->data)));
+    else require(latest->data == picture(format.name, how, false), what + "pixels changed");
   };
-  for (const auto& fmt : kFormats) {
-    auto data = pixels(fmt.yuv);
-    send(data, fmt.caps, fmt.code, true);
+  for (const auto& format : kYuv) {
+    for (const auto& how : kColors)
+      for (bool padded : {true, false}) send(picture(format.name, how, padded), format, how, true);
     const auto retained = latest;  // remains valid through later mapping/recycling and publications
+    auto data = picture(format.name, kColors[0], false);
     data.pop_back();
-    send(data, fmt.caps, fmt.code, false);
-    require(retained->data == kRgb, "recycled input corrupted a retained ROS message");
+    send(data, format, kColors[0], false);
+    require(color_error(retained->data) <= 8, "recycled input corrupted a retained ROS message");
   }
-  send(kRgb, "RGB", 7, true);  // direct-copy formats still use the same publication path
-  send(Bytes(kRgb.begin(), kRgb.end() - 1), "RGB", 7, false);
+  std::vector<Format> direct{{"RGB", 7, false}, {"GRAY8", 1, false}};
+  if (unixfd) direct.push_back({"rggb", 0, false});
+  for (const auto& format : direct) {
+    for (bool padded : {true, false}) send(picture(format.name, kColors[0], padded), format, kColors[0], true);
+    auto data = picture(format.name, kColors[0], false);
+    data.pop_back();
+    send(data, format, kColors[0], false);
+  }
   executor.remove_node(bridge.get_node_base_interface());
   executor.remove_node(reader);
 }
@@ -206,7 +280,7 @@ int main(int argc, char** argv) {
   try {
     require(argc == 2, "pass the component library path");
     gst_init(nullptr, nullptr);
-    converter_checks();
+    writer_checks();
     rclcpp::init(0, nullptr);
     class_loader::ClassLoader loader(argv[1]);
     component_checks(loader, false);

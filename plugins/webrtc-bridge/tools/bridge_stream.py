@@ -317,7 +317,7 @@ class Bridge:
         # strip the 36-byte CAMF header, stamp caps from it, re-attach capture time as offset_end.
         self.hdr_out = None             # the appsrc we push de-headered frames into
         self._hdr_pts = PtsTracker(arrival_clock=time.monotonic_ns)  # preview clock, independent of capture time
-        self._hdr_caps_key = None       # (w, h, pixfmt) the current hdr_out caps were built from
+        self._hdr_caps_key = None       # (w, h, pixfmt, colorimetry) the current hdr_out caps were built from
         self._hdr_warn_last = 0.0       # throttle for per-frame header errors (monotonic s)
         # Capture->now latency (works wherever buffers carry the absolute capture ns in offset_end:
         # unixfd natively, headered shm via the pump; n/a on shm-raw). Sample lists are drained by
@@ -1353,7 +1353,7 @@ class Bridge:
         # pattern + rate hint. One caps set per format, re-stamped if the camera changes mid-stream
         # (rare -- reconnect at another ROI/format; the fmt_tap splice is one-shot, so a Bayer<->mono
         # flip after start still needs a bridge restart, which the warning says).
-        key = (info.width, info.height, info.pixfmt)
+        key = (info.width, info.height, info.pixfmt, info.colorimetry)
         if key != self._hdr_caps_key:
             try:
                 fps = int(_env("CAM_FPS") or 0) or None

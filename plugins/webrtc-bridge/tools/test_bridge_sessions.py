@@ -11,6 +11,7 @@ Run in cam-dev.
 import contextlib
 import logging
 import os
+import struct
 import sys
 import time
 from unittest.mock import patch
@@ -735,3 +736,20 @@ def test_capture_to_encoder_latency_is_taken_at_the_shared_encoders_input():
         # every frame is measured where it enters the encoder's (leaky) queue, however many it then encodes
         assert _pump(lambda: len(b._lat_enc) == 20 and len(frames) >= 1)
         assert all(25 <= lat <= 5000 for lat in b._lat_enc)
+
+
+# ---- the shm+header input -----------------------------------------------------------------------------
+def test_the_header_input_labels_the_stream_and_follows_a_change_of_colorimetry():
+    pixels = b"\x50" * (W * H * 3 // 2)
+    bt709, jpeg = 2 | 3 << 2 | 5 << 5 | 1 << 10, 1 | 4 << 2
+    with _bridge("appsrc name=cam_src is-live=true caps=application/x-cam-frame ! "
+                 "appsink name=hdr_in emit-signals=true sync=false async=false   "
+                 "appsrc name=hdr_out is-live=true format=time ! appsink name=out sync=false async=false") as b:
+        b.pipeline.set_state(Gst.State.PLAYING)
+        seen = []
+        for fid, field in enumerate([bt709, bt709, jpeg]):
+            header = struct.pack("<4sHHQQHHIBBH", b"CAMF", 1, 36, time.time_ns(), fid, W, H, 4, 2, 0, field)
+            b.pipeline.get_by_name("cam_src").emit("push-buffer", Gst.Buffer.new_wrapped(header + pixels))
+            sample = b.pipeline.get_by_name("out").emit("try-pull-sample", 5 * Gst.SECOND)
+            seen.append(sample.get_caps().get_structure(0).get_string("colorimetry"))
+    assert seen == ["bt709", "bt709", "1:4:0:0"]

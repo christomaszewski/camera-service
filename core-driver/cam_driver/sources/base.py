@@ -125,6 +125,12 @@ class Source(ABC):
         whether the playback keys are advertised at all."""
         return None
 
+    @property
+    def colorimetry(self) -> Optional[str]:
+        """How the raw YUV frames delivered so far map to RGB, as GStreamer caps spell it ("bt709",
+        "1:4:0:0"); None when the source cannot tell, or before its first frame."""
+        return None
+
     def take_discontinuity(self) -> bool:
         """Feeder path: is the NEXT frame a known discontinuity (a replay crossing into its next
         recorded session, whose frame ids continue from wherever the recorder's counter was)?

@@ -34,35 +34,34 @@ struct FrameHeader {
                          // 9=NV24 10=YV12 11=UYVY 12=RGBA 13=BGRA 14=RGBx 15=BGRx
   uint8_t  ts_source;    // 0=ptp_chunk 1=camera 2=system 3=sof 4=rtp_ntp
   uint8_t  flags;
-  uint16_t reserved;
+  uint16_t colorimetry;  // how YUV becomes RGB (frame_image.hpp); 0 = not stated, as from older cores
 };
 #pragma pack(pop)
 static_assert(sizeof(FrameHeader) == 36, "FrameHeader must match transport.py (36 bytes)");
 
 struct PixInfo {
-  const char* encoding;   // sensor_msgs encoding published (rgb8 for the converted YUV formats)
-  int bytes_per_px;
-  bool big_endian;
-  Yuv yuv;                // != NONE -> convert the source plane to rgb8 (no YUV sensor_msgs encoding)
+  GstVideoFormat format;
+  const char* encoding;   // sensor_msgs encoding published (rgb8 for YUV, which is converted)
 };
 
 bool pixfmt_info(uint32_t code, PixInfo& out) {
   switch (code) {   // mirrors cam_driver/transport.py _CODE_TO_GST
-    case 1: out = {"mono8", 1, false, Yuv::NONE}; return true;
-    case 2: out = {"mono16", 2, false, Yuv::NONE}; return true;
-    case 3: out = {"mono16", 2, true,  Yuv::NONE}; return true;
-    case 4: out = {"rgb8", 3, false, Yuv::I420}; return true;   // I420 -> rgb8 (decoded color/RTSP)
-    case 5: out = {"rgb8", 3, false, Yuv::NV12}; return true;   // NV12 -> rgb8
-    case 6: out = {"rgb8", 3, false, Yuv::YUY2}; return true;   // YUY2 -> rgb8
-    case 7: out = {"rgb8", 3, false, Yuv::NONE}; return true;   // RGB -> rgb8 (direct)
-    case 8: out = {"bgr8", 3, false, Yuv::NONE}; return true;   // BGR -> bgr8 (direct)
-    case 9: out = {"rgb8", 3, false, Yuv::NV24}; return true;   // NV24 (4:4:4) -> rgb8
-    case 10: out = {"rgb8", 3, false, Yuv::YV12}; return true;  // YV12 (I420, V/U swapped) -> rgb8
-    case 11: out = {"rgb8", 3, false, Yuv::UYVY}; return true;  // UYVY (4:2:2) -> rgb8
-    // RGBx/BGRx: the 4th byte is undefined padding, published as alpha -- consumers that
-    // care about alpha shouldn't be fed an x-format; the geometry/stride are what matter.
-    case 12: case 14: out = {"rgba8", 4, false, Yuv::NONE}; return true;  // RGBA/RGBx (direct)
-    case 13: case 15: out = {"bgra8", 4, false, Yuv::NONE}; return true;  // BGRA/BGRx (direct)
+    case 1: out = {GST_VIDEO_FORMAT_GRAY8, "mono8"}; return true;
+    case 2: out = {GST_VIDEO_FORMAT_GRAY16_LE, "mono16"}; return true;
+    case 3: out = {GST_VIDEO_FORMAT_GRAY16_BE, "mono16"}; return true;
+    case 4: out = {GST_VIDEO_FORMAT_I420, "rgb8"}; return true;   // every decoded (USB MJPEG, RTSP) camera
+    case 5: out = {GST_VIDEO_FORMAT_NV12, "rgb8"}; return true;
+    case 6: out = {GST_VIDEO_FORMAT_YUY2, "rgb8"}; return true;
+    case 7: out = {GST_VIDEO_FORMAT_RGB, "rgb8"}; return true;
+    case 8: out = {GST_VIDEO_FORMAT_BGR, "bgr8"}; return true;
+    case 9: out = {GST_VIDEO_FORMAT_NV24, "rgb8"}; return true;
+    case 10: out = {GST_VIDEO_FORMAT_YV12, "rgb8"}; return true;
+    case 11: out = {GST_VIDEO_FORMAT_UYVY, "rgb8"}; return true;
+    case 12: out = {GST_VIDEO_FORMAT_RGBA, "rgba8"}; return true;
+    case 13: out = {GST_VIDEO_FORMAT_BGRA, "bgra8"}; return true;
+    // The 4th byte of an x-format is undefined and is published as alpha.
+    case 14: out = {GST_VIDEO_FORMAT_RGBx, "rgba8"}; return true;
+    case 15: out = {GST_VIDEO_FORMAT_BGRx, "bgra8"}; return true;
     default: return false;
   }
 }
@@ -117,11 +116,12 @@ class CamHeaderBridge : public CamBridgeBase {
     out.height = hdr.height;
     out.data = src;
     out.size = src_size;
-    out.yuv = pix.yuv;       // publish() converts directly into the message while this stays mapped
+    out.format = pix.format;
+    out.colorimetry = cam_frame::colorimetry_from_header(hdr.colorimetry);
     // A bayer camera is labeled by the CAM_ROS_ENCODING hint (the header only knows GRAY8); mono/color
     // fall back to the header's pixfmt. image_proc (composed by the launch) does any debayering.
-    out.encoding = (!encoding_.empty() && pix.bytes_per_px == 1) ? encoding_ : pix.encoding;
-    out.big_endian = pix.big_endian;
+    out.encoding = (!encoding_.empty() && pix.format == GST_VIDEO_FORMAT_GRAY8) ? encoding_ : pix.encoding;
+    out.big_endian = pix.format == GST_VIDEO_FORMAT_GRAY16_BE;
     out.stamp_ns = static_cast<int64_t>(hdr.timestamp_ns);
     out.frame_id = hdr.frame_id;
     return true;

@@ -50,6 +50,20 @@ class FrameInfo:
     pixfmt: str                # GStreamer raw format string, e.g. "GRAY8"
     ts_source: str             # provenance name (see TS_SOURCE_NAME)
     header_len: int            # offset to pixel data (>= HEADER_SIZE on v2+ headers)
+    colorimetry: str = None    # of a YUV frame, as caps spell it; None = the core did not say
+
+
+# GStreamer's (range, matrix, transfer, primaries) numbers -> its name for them. Caps are compared as
+# text, so a combination that has a name must be spelled by it; any other is spelled "1:4:0:0".
+_COLORIMETRY_NAMES = {(2, 4, 16, 4): "bt601", (2, 3, 5, 1): "bt709", (2, 5, 6, 5): "smpte240m",
+                      (2, 6, 11, 7): "bt2020", (2, 6, 13, 7): "bt2020-10", (2, 6, 14, 7): "bt2100-pq",
+                      (2, 6, 15, 7): "bt2100-hlg"}
+
+
+def colorimetry_text(field):
+    """The header's colorimetry field (transport.py pack_colorimetry) as caps text; None when 0."""
+    numbers = (field & 3, field >> 2 & 7, field >> 5 & 31, field >> 10 & 15)
+    return _COLORIMETRY_NAMES.get(numbers, "%d:%d:%d:%d" % numbers) if any(numbers) else None
 
 
 def parse_header(data):
@@ -60,7 +74,7 @@ def parse_header(data):
     never slice past the mapped region."""
     if len(data) < HEADER_SIZE:
         raise HeaderError("buffer too small for header: {} < {}".format(len(data), HEADER_SIZE))
-    magic, version, header_len, ts, fid, w, h, pixfmt, src, _flags, _ = struct.unpack(
+    magic, version, header_len, ts, fid, w, h, pixfmt, src, _flags, colorimetry = struct.unpack(
         _FORMAT, bytes(data[:HEADER_SIZE]))
     if magic != MAGIC:
         raise HeaderError("bad magic {!r}".format(magic))
@@ -74,7 +88,8 @@ def parse_header(data):
     if not (w and h):
         raise HeaderError("bad geometry {}x{}".format(w, h))
     return FrameInfo(timestamp_ns=ts, frame_id=fid, width=w, height=h, pixfmt=fmt,
-                     ts_source=TS_SOURCE_NAME.get(src, str(src)), header_len=header_len)
+                     ts_source=TS_SOURCE_NAME.get(src, str(src)), header_len=header_len,
+                     colorimetry=colorimetry_text(colorimetry))
 
 
 def caps_for_frame(info, bayer=None, debayer=True, fps=None):
@@ -93,6 +108,8 @@ def caps_for_frame(info, bayer=None, debayer=True, fps=None):
     s += ",width={},height={}".format(info.width, info.height)
     if fps:
         s += ",framerate={}/1".format(int(fps))
+    if info.colorimetry:
+        s += ",colorimetry=(string){}".format(info.colorimetry)
     return s
 
 

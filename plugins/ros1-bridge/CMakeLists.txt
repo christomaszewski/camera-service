@@ -7,7 +7,7 @@ endif()
 
 find_package(catkin REQUIRED COMPONENTS roscpp sensor_msgs image_transport)
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(GST REQUIRED gstreamer-1.0 gstreamer-app-1.0)
+pkg_check_modules(GST REQUIRED gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0)
 find_package(Threads REQUIRED)   # std::thread (the bus watcher)
 
 catkin_package(CATKIN_DEPENDS roscpp sensor_msgs image_transport)

@@ -35,7 +35,7 @@ from gi.repository import Gst
 from .. import transport
 from ..formats import bytes_per_frame, parse_pixel_format
 from ..timestamps import FrameStamp, TimestampSource
-from ..video_layout import FrameLayout
+from ..video_layout import FrameLayout, colorimetry_text
 from .base import SourceConfigChanged
 from .gstbase import GstPipelineSource
 
@@ -63,6 +63,7 @@ class ShmSource(GstPipelineSource):
         self._mismatch: str | None = None      # a config mismatch, surfaced by reopen() as fatal
         self._errored = False                  # the reader pipeline posted ERROR (socket gone/absent)
         self._bad_headers = 0
+        self._header_colorimetry = transport.NO_COLORIMETRY
         self._last_source = TimestampSource.SYSTEM
         self._delivered = 0
 
@@ -181,6 +182,9 @@ class ShmSource(GstPipelineSource):
             except ValueError:
                 source = TimestampSource.SYSTEM
             self._last_source = source
+            if hdr.colorimetry != self._header_colorimetry:
+                self._header_colorimetry = hdr.colorimetry
+                self._colorimetry = colorimetry_text(hdr.colorimetry)
             stamp = FrameStamp(frame_id=int(hdr.frame_id), timestamp_ns=int(hdr.timestamp_ns), source=source,
                                system_ns=now, camera_ns=int(hdr.timestamp_ns), chunk_ns=None)
             self._note_data()
@@ -196,6 +200,7 @@ class ShmSource(GstPipelineSource):
                 self._fail_config(f"a unixfd frame is {size} bytes, {self._gst_format} "
                                   f"{self.cfg.width}x{self.cfg.height} is {self._expected}")
                 return Gst.FlowReturn.OK
+            self._note_caps(sample)
             fid, ts = int(buf.offset), int(buf.offset_end)
             if fid != _OFFSET_NONE and ts not in (0, _OFFSET_NONE):
                 # the core's own unixfd convention: offset = frame id, offset_end = absolute capture ns

@@ -8,7 +8,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from cam_driver.transport import (  # noqa: E402
-    CAPS, HEADER_SIZE, TS_SOURCE_CODE, FrameHeader, TransportError, unpack_header,
+    CAPS, HEADER_SIZE, NO_COLORIMETRY, TS_SOURCE_CODE, FrameHeader, TransportError, unpack_header,
 )
 
 
@@ -117,6 +117,24 @@ def test_unixfd_bridge_covers_every_bayer_pattern():
         return
     missing = [p for p in sorted(set(_BAYER_MAP.values())) if f'"{p}"' not in src]
     assert not missing, f"cam_unixfd_bridge caps_to_meta is missing Bayer pattern(s) {missing}"
+
+
+def test_both_ros_bridges_build_the_same_frame_code():
+    # frame_image.hpp turns a frame into a ROS image; each package carries its own copy.
+    one, two = (_bridge_src(name, "src", "frame_image.hpp") for name in ("ros1-bridge", "ros2-bridge"))
+    assert one == two
+
+
+def test_colorimetry_uses_the_bytes_that_were_reserved():
+    # The C++ bridges and the webrtc bridge read these bits: range, matrix, transfer, primaries from bit 0 up.
+    plain = dict(timestamp_ns=1, frame_id=1, width=8, height=8, pixfmt="I420")
+    assert FrameHeader(**plain).pack()[34:36] == b"\0\0"          # not stated: what older cores send
+    assert unpack_header(FrameHeader(**plain).pack()).colorimetry == NO_COLORIMETRY
+    raw = FrameHeader(**plain, colorimetry=(2, 3, 5, 1)).pack()     # bt709
+    assert len(raw) == 36 and int.from_bytes(raw[34:36], "little") == 2 | 3 << 2 | 5 << 5 | 1 << 10
+    assert unpack_header(raw).colorimetry == (2, 3, 5, 1)
+    # a number too big for its bits is "unknown" and does not spill into the next one
+    assert unpack_header(FrameHeader(**plain, colorimetry=(2, 3, 99, 1)).pack()).colorimetry == (2, 3, 0, 1)
 
 
 def test_ts_source_codes_stable():
