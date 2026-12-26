@@ -259,6 +259,7 @@ class ReplaySource(GstPipelineSource):
         self._playback._coordination_cancel = self._stop_evt
         self._finished = False
         self._failed = False
+        self._window_ended = False  # stream-copy: this reader has passed `to` (see _stamp_probe)
         self._mkv_caps = None
         self._enc = None            # (caps, parser, decoder) for a stream-copy run
         self._untile = None         # frame-bytes transform back to the source frame: un-tiling a CFA-tiled
@@ -519,6 +520,7 @@ class ReplaySource(GstPipelineSource):
 
     def configure(self) -> None:
         self._gen += 1
+        self._window_ended = False
         super().configure()
         bus = self._pipeline.get_bus()
         bus.add_signal_watch()
@@ -685,15 +687,26 @@ class ReplaySource(GstPipelineSource):
             _caps, parser, sw_decoder = self._enc
             decoder, conv = select_decoder(sw_decoder, self._hw_decode_available(),
                                            getattr(self.cfg, "decoder", "auto"))
-            decode_queue = "queue max-size-buffers=8" if self._playback.coordinated else \
-                "queue leaky=downstream max-size-buffers=8"
+            # async=false: by default no sink starts until EVERY sink has a buffer. The encoded one had its
+            # first AU at once and sat on it, its queue filled, the tee stopped -- while the decoder still
+            # needed a dozen AUs (one per frame thread) for its first picture. Nothing ever moved again.
+            #
+            # Neither branch drops. This is a file: a slow decoder or consumer costs time, not frames, and
+            # one AU missing breaks every picture up to the next keyframe, which the decoder hands on as good.
+            #
+            # Both queues are bounded in frames alone, not by the default second. A coordinated start holds
+            # the first AU until a picture is decoded, and one second of a 5 fps camera is too few AUs for
+            # that. 40 > 16 frame threads (gst-libav's limit) + 16 reordered pictures (the codecs').
+            queue = "queue max-size-time=0 max-size-bytes=0 max-size-buffers"
+            # The file holds whole JPEGs. jpegparse would only re-time them (on 1.20 in the buffer both
+            # branches share), and _stamp_for, which goes by PTS, would give them other frames' stamps.
+            parser = "" if parser == "jpegparse" else f"{parser} ! "
             return (
                 f"{src} ! tee name=st "
-                # decode branch is BEST-EFFORT (consumers); leaky so a slow decoder drops
-                # here instead of stalling the must-not-drop stream-copy branch below
-                f"st. ! {decode_queue} ! {parser} ! {decoder} ! {conv} ! "
-                f"video/x-raw,format=I420,width={w},height={h} ! {raw_sink} "
-                f"st. ! queue ! appsink name=encsink emit-signals=true max-buffers=8 drop=false sync=false"
+                f"st. ! {queue}=8 ! {parser}{decoder} ! {conv} ! "
+                f"video/x-raw,format=I420,width={w},height={h} ! {raw_sink} async=false "
+                f"st. ! {queue}=40 ! appsink name=encsink emit-signals=true max-buffers=8 drop=false "
+                f"sync=false async=false"
             )
         gst_format = self._container_format(hdr)
         if self._stored_shape is not None:
@@ -722,6 +735,16 @@ class ReplaySource(GstPipelineSource):
             return False
         return True
 
+    def _stamp_probe(self, pad, info) -> Gst.PadProbeReturn:
+        """A stream-copy run ends its window HERE: the first AU at or past `to` is replaced by EOS behind
+        the AUs still queued in both branches (and in the decoder), and _on_eos finishes once they are
+        out. Finishing at the tee cut them off. The AU itself meets a closed pad, which stops the reader."""
+        ret = super()._stamp_probe(pad, info)
+        if self._window_ended:
+            for branch in pad.get_parent_element().srcpads:
+                branch.push_event(Gst.Event.new_eos())
+        return ret
+
     # ---- re-stamping (frame N of the recording = CSV row N) ----------------
     def _new_stamp(self, buf) -> FrameStamp:
         self._last_data_ns = time.time_ns()
@@ -742,7 +765,9 @@ class ReplaySource(GstPipelineSource):
         if self._from_ns is not None and raw < self._from_ns:
             return st                      # before the window: decoded, never paced or delivered
         if self._to_ns is not None and raw >= self._to_ns:
-            if not self._finished and not self._playback.coordinated:
+            if self._enc:
+                self._window_ended = True   # _stamp_probe ends the stream
+            elif not self._finished and not self._playback.coordinated:
                 log.info("replay: window end reached (%d frames delivered)", idx)
                 self._finish(self._gen)
             return st
@@ -807,6 +832,10 @@ class ReplaySource(GstPipelineSource):
     def _on_eos(self, _bus, _msg, gen: int) -> None:
         if gen != self._gen or self._finished:
             return   # a reader already replaced (restart raced the EOS)
+        if self._window_ended:
+            log.info("replay: window end reached at row %d", self._idx - 1)
+            self._finish(gen)
+            return
         if self._part_idx + 1 < len(self._run.mkv_paths):
             self._halt_reader()
             self._part_idx += 1

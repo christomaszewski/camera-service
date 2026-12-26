@@ -223,6 +223,10 @@ reprocess). `restart` mid-session records the data again from its start into the
 re-recorded replay's sidecar header carries `replay_of` (the session prefixes it was played from)
 and `replay_epoch_unix_ns`, so the new run links back to its origin.
 
+A stream-copied recording (RTSP, USB MJPEG/H.264) replays the same way: every recorded frame and every
+decoded picture is delivered, from any starting point. If the decoder or a consumer cannot keep up, the
+replay falls behind its timeline instead of dropping frames.
+
 ### Pinned GStreamer 1.28.9 on a development machine
 
 The `dev` platform defaults to Ubuntu 26.04 with GStreamer 1.28.9 in both the core and WebRTC
